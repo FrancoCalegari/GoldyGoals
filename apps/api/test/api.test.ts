@@ -849,3 +849,186 @@ test('10. Full CRUD for Goals and Rewards (detail, update, permission checks, pe
     await app.close();
   }
 });
+
+test('11. Sequential multi-phase TIME_QUEST: timer -> quiz with minPassPercent -> evidence -> reward claim', async () => {
+  const { app, db } = await buildApp({ dbPath: ':memory:' });
+  try {
+    const regA = await jsonReq(app, 'POST', '/api/v1/auth/register', {
+      body: { name: 'Ana', email: 'ana.phase@example.com', password: 'Password123!' },
+    });
+    const tokenA = regA.body.data.accessToken as string;
+    const ws = regA.body.data.workspaces[0];
+
+    const regB = await jsonReq(app, 'POST', '/api/v1/auth/register', {
+      body: { name: 'Luis', email: 'luis.phase@example.com', password: 'Password123!', inviteCode: ws.inviteCode },
+    });
+    const tokenB = regB.body.data.accessToken as string;
+
+    const questRes = await jsonReq(app, 'POST', `/api/v1/workspaces/${ws.id}/goals`, {
+      token: tokenA,
+      body: {
+        title: 'Estudio + Evaluación',
+        type: 'TIME_QUEST',
+        rewardCoins: 100,
+        questPayload: {
+          sequential: true,
+          strictFocus: true,
+          graceSeconds: 5,
+          items: [
+            { id: 'p1', title: 'Estudiar tema', kind: 'TIMER', durationSeconds: 10 },
+            {
+              id: 'p2',
+              title: 'Cuestionario final',
+              kind: 'QUIZ',
+              minPassPercent: 70,
+              quizPayload: {
+                questions: [
+                  {
+                    id: 'q1',
+                    kind: 'MULTIPLE_CHOICE',
+                    prompt: '2 + 2',
+                    points: 10,
+                    options: ['3', '4'],
+                    correctOptionIndex: 1,
+                  },
+                  {
+                    id: 'q2',
+                    kind: 'TRUE_FALSE',
+                    prompt: 'Node soporta ESM',
+                    points: 10,
+                    correctBoolean: true,
+                  },
+                ],
+              },
+            },
+            { id: 'p3', title: 'Resumen final', kind: 'EVIDENCE' },
+          ],
+        },
+      },
+    });
+    assert.equal(questRes.status, 201);
+    const goalId = questRes.body.data.id as string;
+
+    // Participant B must NOT see quiz answer keys inside questPayload
+    const goalForB = await jsonReq(app, 'GET', `/api/v1/workspaces/${ws.id}/goals/${goalId}`, { token: tokenB });
+    assert.equal(goalForB.status, 200);
+    assert.equal(goalForB.body.data.questPayload.items[1].quizPayload.questions[0].correctOptionIndex, undefined);
+    assert.equal(goalForB.body.data.questPayload.items[1].quizPayload.questions[1].correctBoolean, undefined);
+
+    const startRes = await jsonReq(app, 'POST', `/api/v1/workspaces/${ws.id}/goals/${goalId}/time-quest/start`, {
+      token: tokenB,
+      body: {},
+    });
+    assert.equal(startRes.status, 201);
+    const sessionId = startRes.body.data.sessionId as string;
+    assert.equal(startRes.body.data.questPayload.items[1].quizPayload.questions[0].correctOptionIndex, undefined);
+
+    // Simulate 12s elapsed for TIMER phase
+    db.prepare('UPDATE time_quest_sessions SET started_at = ? WHERE id = ?').run(
+      new Date(Date.now() - 12_000).toISOString(),
+      sessionId,
+    );
+
+    // Check quiz phase with 50% (1/2) -> fails minPassPercent 70%
+    const checkFail = await jsonReq(
+      app,
+      'POST',
+      `/api/v1/workspaces/${ws.id}/goals/${goalId}/time-quest/${sessionId}/check-quiz`,
+      {
+        token: tokenB,
+        body: {
+          itemId: 'p2',
+          answersPayload: [
+            { questionId: 'q1', selectedOptionIndex: 0 },
+            { questionId: 'q2', selectedBoolean: true },
+          ],
+        },
+      },
+    );
+    assert.equal(checkFail.status, 200);
+    assert.equal(checkFail.body.data.passed, false);
+    assert.equal(checkFail.body.data.percent, 50);
+
+    // Attempt finish with 50% quiz -> rejected with 409 QUEST_QUIZ_MIN_SCORE_NOT_MET
+    const finishFailQuiz = await jsonReq(
+      app,
+      'POST',
+      `/api/v1/workspaces/${ws.id}/goals/${goalId}/time-quest/${sessionId}/finish`,
+      {
+        token: tokenB,
+        body: {
+          completedItemIds: ['p1', 'p2', 'p3'],
+          itemSubmissions: [
+            {
+              itemId: 'p2',
+              answersPayload: [
+                { questionId: 'q1', selectedOptionIndex: 0 },
+                { questionId: 'q2', selectedBoolean: true },
+              ],
+            },
+            { itemId: 'p3', evidenceText: 'Resumen listo' },
+          ],
+        },
+      },
+    );
+    assert.equal(finishFailQuiz.status, 409);
+    assert.equal(finishFailQuiz.body.error?.code, 'QUEST_QUIZ_MIN_SCORE_NOT_MET');
+
+    // Retry quiz with 100% -> passes
+    const checkPass = await jsonReq(
+      app,
+      'POST',
+      `/api/v1/workspaces/${ws.id}/goals/${goalId}/time-quest/${sessionId}/check-quiz`,
+      {
+        token: tokenB,
+        body: {
+          itemId: 'p2',
+          answersPayload: [
+            { questionId: 'q1', selectedOptionIndex: 1 },
+            { questionId: 'q2', selectedBoolean: true },
+          ],
+        },
+      },
+    );
+    assert.equal(checkPass.status, 200);
+    assert.equal(checkPass.body.data.passed, true);
+    assert.equal(checkPass.body.data.percent, 100);
+
+    // Finish all 3 phases -> succeeds
+    const finishOk = await jsonReq(
+      app,
+      'POST',
+      `/api/v1/workspaces/${ws.id}/goals/${goalId}/time-quest/${sessionId}/finish`,
+      {
+        token: tokenB,
+        body: {
+          completedItemIds: ['p1', 'p2', 'p3'],
+          itemSubmissions: [
+            {
+              itemId: 'p2',
+              answersPayload: [
+                { questionId: 'q1', selectedOptionIndex: 1 },
+                { questionId: 'q2', selectedBoolean: true },
+              ],
+            },
+            { itemId: 'p3', evidenceText: 'Resumen completado' },
+          ],
+        },
+      },
+    );
+    assert.equal(finishOk.status, 201);
+    assert.equal(finishOk.body.data.status, 'PENDING_REVIEW');
+
+    // Approve & claim 100 GoldyCoins
+    const rev = await jsonReq(
+      app,
+      'POST',
+      `/api/v1/workspaces/${ws.id}/submissions/${finishOk.body.data.submissionId}/review`,
+      { token: tokenA, body: { decision: 'APPROVED' } },
+    );
+    assert.equal(rev.status, 200);
+    assert.equal(rev.body.data.balanceAfter, 100);
+  } finally {
+    await app.close();
+  }
+});

@@ -119,11 +119,14 @@ export interface QuizPayload {
 export interface TimeQuestItem {
   id: string;
   title: string;
-  kind: 'CHECKLIST' | 'TIMER';
+  kind: 'CHECKLIST' | 'TIMER' | 'EVIDENCE' | 'QUIZ';
   durationSeconds?: number | null;
+  minPassPercent?: number | null;
+  quizPayload?: QuizPayload | null;
 }
 
 export interface QuestPayload {
+  sequential?: boolean;
   strictFocus: boolean;
   graceSeconds: number;
   items: TimeQuestItem[];

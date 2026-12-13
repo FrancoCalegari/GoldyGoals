@@ -12,7 +12,14 @@ import {
   sanitizeQuizForParticipant,
   type QuizPayload,
 } from '../lib/quiz.ts';
-import { getRequiredTimerSeconds, questPayloadSchema, type QuestPayload } from '../lib/timeQuest.ts';
+import {
+  evaluateTimeQuestQuizItem,
+  getRequiredTimerSeconds,
+  questPayloadSchema,
+  sanitizeQuestForParticipant,
+  timeQuestItemSubmissionSchema,
+  type QuestPayload,
+} from '../lib/timeQuest.ts';
 import {
   createAuthenticateHook,
   isInstitutionStaff,
@@ -96,7 +103,13 @@ interface GoalRow {
 
 const finishTimeQuestSchema = z.object({
   completedItemIds: z.array(z.string().min(1)).min(1),
+  itemSubmissions: z.array(timeQuestItemSubmissionSchema).default([]),
   note: z.string().trim().max(1000).optional(),
+});
+
+const checkTimeQuestQuizSchema = z.object({
+  itemId: z.string().min(1),
+  answersPayload: quizAnswersSchema,
 });
 
 const abortTimeQuestSchema = z.object({
@@ -199,7 +212,7 @@ function serializeGoal(g: GoalWithMetaRow, ctx: WorkspaceContext) {
     dueDate: g.due_date,
     status: g.status,
     quizPayload: parsedQuiz ? (canSeeAnswers ? parsedQuiz : sanitizeQuizForParticipant(parsedQuiz)) : null,
-    questPayload: parsedQuest,
+    questPayload: parsedQuest ? (canSeeAnswers ? parsedQuest : sanitizeQuestForParticipant(parsedQuest)) : null,
     createdAt: g.created_at,
   };
 }
@@ -603,9 +616,51 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
           goalId,
           startedAt,
           requiredTimerSeconds,
-          questPayload,
+          questPayload: sanitizeQuestForParticipant(questPayload),
         },
       });
+    },
+  );
+
+  app.post(
+    '/api/v1/workspaces/:wid/goals/:goalId/time-quest/:sessionId/check-quiz',
+    { preHandler: authenticate, schema: { tags: ['Goals'] } },
+    async (request) => {
+      const { wid, goalId, sessionId } = request.params as { wid: string; goalId: string; sessionId: string };
+      const ctx = loadWorkspaceContext(db, request, wid);
+      const member = ctx.member!;
+      const body = checkTimeQuestQuizSchema.parse(request.body);
+
+      const session = db
+        .prepare(
+          `SELECT status FROM time_quest_sessions
+           WHERE id = ? AND goal_id = ? AND workspace_id = ? AND member_id = ?`,
+        )
+        .get(sessionId, goalId, wid, member.id) as { status: string } | undefined;
+
+      if (!session) {
+        throw new AppError(404, 'SESSION_NOT_FOUND', 'Time Quest session not found');
+      }
+      if (session.status !== 'RUNNING') {
+        throw new AppError(409, 'SESSION_NOT_RUNNING', `Session already ended with status ${session.status}`);
+      }
+
+      const goal = db
+        .prepare('SELECT quest_payload FROM goals WHERE id = ? AND workspace_id = ? AND type = ?')
+        .get(goalId, wid, 'TIME_QUEST') as { quest_payload: string | null } | undefined;
+
+      if (!goal?.quest_payload) {
+        throw new AppError(404, 'GOAL_NOT_FOUND', 'Time Quest goal not found');
+      }
+
+      const questPayload = JSON.parse(goal.quest_payload) as QuestPayload;
+      const item = questPayload.items.find((i) => i.id === body.itemId && i.kind === 'QUIZ');
+      if (!item || !item.quizPayload) {
+        throw new AppError(404, 'QUEST_QUIZ_NOT_FOUND', 'Quiz step not found in this Time Quest');
+      }
+
+      const evalResult = evaluateTimeQuestQuizItem(item, body.answersPayload);
+      return { data: evalResult };
     },
   );
 
@@ -631,6 +686,48 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
       const missingItems = questPayload.items.filter((item) => !completedSet.has(item.id));
       if (missingItems.length > 0) {
         throw new AppError(400, 'QUEST_ITEMS_INCOMPLETE', 'All Time Quest items must be completed');
+      }
+
+      const subByItem = new Map(body.itemSubmissions.map((s) => [s.itemId, s]));
+      const phaseNotes: string[] = [];
+      let totalQuizSuggested = 0;
+      let hasQuizPhase = false;
+
+      for (const item of questPayload.items) {
+        if (item.kind === 'EVIDENCE') {
+          const itemSub = subByItem.get(item.id);
+          if (!itemSub?.evidenceText?.trim()) {
+            throw new AppError(
+              400,
+              'QUEST_EVIDENCE_REQUIRED',
+              `Evidence is required for phase "${item.title}"`,
+            );
+          }
+          phaseNotes.push(`${item.title}: ${itemSub.evidenceText.trim()}`);
+        } else if (item.kind === 'QUIZ' && item.quizPayload) {
+          hasQuizPhase = true;
+          const itemSub = subByItem.get(item.id);
+          if (!itemSub?.answersPayload?.length) {
+            throw new AppError(
+              400,
+              'QUEST_ANSWERS_REQUIRED',
+              `Quiz answers are required for phase "${item.title}"`,
+            );
+          }
+          const evalRes = evaluateTimeQuestQuizItem(item, itemSub.answersPayload);
+          if (!evalRes.passed) {
+            throw new AppError(
+              409,
+              'QUEST_QUIZ_MIN_SCORE_NOT_MET',
+              `Quiz "${item.title}" scored ${evalRes.percent}%, minimum required is ${evalRes.minPassPercent}%`,
+              evalRes,
+            );
+          }
+          totalQuizSuggested += evalRes.suggestedScore;
+          phaseNotes.push(
+            `${item.title}: ${evalRes.percent}% (${evalRes.suggestedScore}/${evalRes.maxScore} pts, mín ${evalRes.minPassPercent}%)`,
+          );
+        }
       }
 
       const requiredTimerSeconds = getRequiredTimerSeconds(questPayload);
@@ -669,11 +766,17 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
           `UPDATE time_quest_sessions
            SET status = 'COMPLETED', ended_at = ?, elapsed_seconds = ?, items_state = ?
            WHERE id = ?`,
-        ).run(endedAt, elapsedSeconds, JSON.stringify(body.completedItemIds), sessionId);
+        ).run(
+          endedAt,
+          elapsedSeconds,
+          JSON.stringify({ completedItemIds: body.completedItemIds, itemSubmissions: body.itemSubmissions }),
+          sessionId,
+        );
 
         const summaryLines = [
           `Time Quest completado en ${elapsedSeconds}s (requerido: ${requiredTimerSeconds}s).`,
-          `Tareas: ${questPayload.items.map((i) => i.title).join(', ')}.`,
+          `Fases: ${questPayload.items.map((i) => i.title).join(' -> ')}.`,
+          phaseNotes.length > 0 ? `Resultados: ${phaseNotes.join(' | ')}.` : '',
           body.note ? `Nota: ${body.note}` : '',
         ]
           .filter(Boolean)
@@ -682,9 +785,17 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
         const submissionId = newId();
         db.prepare(
           `INSERT INTO goal_submissions (
-            id, goal_id, workspace_id, member_id, status, evidence_text
-          ) VALUES (?, ?, ?, ?, 'PENDING_REVIEW', ?)`,
-        ).run(submissionId, goalId, wid, member.id, summaryLines);
+            id, goal_id, workspace_id, member_id, status, evidence_text, answers_payload, suggested_score
+          ) VALUES (?, ?, ?, ?, 'PENDING_REVIEW', ?, ?, ?)`,
+        ).run(
+          submissionId,
+          goalId,
+          wid,
+          member.id,
+          summaryLines,
+          body.itemSubmissions.length > 0 ? JSON.stringify(body.itemSubmissions) : null,
+          hasQuizPhase ? totalQuizSuggested : null,
+        );
 
         return { submissionId, elapsedSeconds };
       });

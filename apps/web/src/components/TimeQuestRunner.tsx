@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, apiRequest } from '../api';
 import { playSound } from '../lib/sound';
-import type { GoalItem } from '../types';
+import type { GoalItem, QuizAnswer } from '../types';
 import { Modal } from './Modal';
 
 interface TimeQuestRunnerProps {
@@ -24,6 +24,11 @@ export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: Tim
   const [activeTimerId, setActiveTimerId] = useState<string | null>(null);
   const [secondsLeft, setSecondsLeft] = useState(0);
   const [graceLeft, setGraceLeft] = useState<number | null>(null);
+  const [evidenceByItem, setEvidenceByItem] = useState<Record<string, string>>({});
+  const [quizAnswersByItem, setQuizAnswersByItem] = useState<Record<string, Record<string, QuizAnswer>>>({});
+  const [quizResultByItem, setQuizResultByItem] = useState<
+    Record<string, { passed: boolean; percent: number; minPassPercent: number }>
+  >({});
   const [note, setNote] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [failReason, setFailReason] = useState<string | null>(null);
@@ -34,6 +39,7 @@ export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: Tim
   sessionRef.current = sessionId;
 
   const quest = goal?.questPayload ?? null;
+  const sequential = quest?.sequential ?? true;
   const strictFocus = quest?.strictFocus ?? true;
   const graceSeconds = quest?.graceSeconds ?? 0;
 
@@ -70,6 +76,9 @@ export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: Tim
     setActiveTimerId(null);
     setSecondsLeft(0);
     setGraceLeft(null);
+    setEvidenceByItem({});
+    setQuizAnswersByItem({});
+    setQuizResultByItem({});
     setNote('');
     setError(null);
     setFailReason(null);
@@ -186,6 +195,7 @@ export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: Tim
     if (!goal || !quest) return;
     setError(null);
     setFailReason(null);
+    setQuizResultByItem({});
     try {
       const res = await apiRequest<{ sessionId: string }>(
         `/workspaces/${workspaceId}/goals/${goal.id}/time-quest/start`,
@@ -200,13 +210,47 @@ export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: Tim
     }
   }
 
-  async function handleFinish() {
+  async function handleVerifyQuizPhase(itemId: string) {
     if (!goal || !sessionId) return;
     setError(null);
+    const ansMap = quizAnswersByItem[itemId] ?? {};
+    const answersPayload = Object.values(ansMap);
     try {
+      const res = await apiRequest<{ passed: boolean; percent: number; minPassPercent: number }>(
+        `/workspaces/${workspaceId}/goals/${goal.id}/time-quest/${sessionId}/check-quiz`,
+        { method: 'POST', body: { itemId, answersPayload } },
+      );
+      setQuizResultByItem((prev) => ({ ...prev, [itemId]: res }));
+      if (res.passed) {
+        setCompletedIds((prev) => (prev.includes(itemId) ? prev : [...prev, itemId]));
+        playSound('coin_received');
+      } else {
+        playSound('quest_fail');
+      }
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'No se pudo verificar el cuestionario');
+    }
+  }
+
+  async function handleFinish() {
+    if (!goal || !sessionId || !quest) return;
+    setError(null);
+    try {
+      const itemSubmissions = quest.items
+        .filter((it) => it.kind === 'EVIDENCE' || it.kind === 'QUIZ')
+        .map((it) =>
+          it.kind === 'EVIDENCE'
+            ? { itemId: it.id, evidenceText: evidenceByItem[it.id] ?? '' }
+            : { itemId: it.id, answersPayload: Object.values(quizAnswersByItem[it.id] ?? {}) },
+        );
+
       await apiRequest(`/workspaces/${workspaceId}/goals/${goal.id}/time-quest/${sessionId}/finish`, {
         method: 'POST',
-        body: { completedItemIds: completedIds, note: note.trim() || undefined },
+        body: {
+          completedItemIds: completedIds,
+          itemSubmissions,
+          note: note.trim() || undefined,
+        },
       });
       setStatus('COMPLETED');
       playSound('quest_finish');
@@ -240,11 +284,12 @@ export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: Tim
         <div>
           <p className="muted" style={{ marginTop: 0 }}>
             Recompensa: <strong>🪙 +{goal.rewardCoins} GoldyCoins</strong> ·{' '}
+            {sequential ? 'Fases secuenciales (se desbloquean en orden) · ' : ''}
             {strictFocus
               ? graceSeconds === 0
-                ? 'Modo foco estricto (salir de la ventana falla al instante).'
-                : `Modo foco con margen de ${graceSeconds}s para volver a la ventana.`
-              : 'Modo foco flexible.'}
+                ? 'Foco estricto (salir de la ventana falla al instante).'
+                : `Foco con margen de ${graceSeconds}s para volver a la ventana.`
+              : 'Foco flexible.'}
           </p>
 
           {error ? <div className="alert error">{error}</div> : null}
@@ -263,17 +308,23 @@ export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: Tim
           {status === 'IDLE' ? (
             <div>
               <div className="quiz-box">
-                <strong>Repertorio a completar:</strong>
-                <ul style={{ marginBottom: 0 }}>
+                <strong>Fases del repertorio:</strong>
+                <ol style={{ marginBottom: 0 }}>
                   {quest.items.map((item) => (
                     <li key={item.id}>
                       {item.title}{' '}
                       <span className="badge">
-                        {item.kind === 'TIMER' ? `Temporizador ${item.durationSeconds}s` : 'Checklist'}
+                        {item.kind === 'TIMER'
+                          ? `Temporizador ${item.durationSeconds}s`
+                          : item.kind === 'QUIZ'
+                            ? `Cuestionario (mín ${item.minPassPercent ?? 70}%)`
+                            : item.kind === 'EVIDENCE'
+                              ? 'Evidencia'
+                              : 'Checklist'}
                       </span>
                     </li>
                   ))}
-                </ul>
+                </ol>
               </div>
               <button type="button" className="primary" style={{ width: '100%' }} onClick={() => void handleStart()}>
                 Iniciar Time Quest
@@ -296,40 +347,173 @@ export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: Tim
                 </div>
               ) : null}
 
-              {quest.items.map((item) => {
+              {quest.items.map((item, idx) => {
                 const done = completedIds.includes(item.id);
+                const unlocked = !sequential || idx === 0 || completedIds.includes(quest.items[idx - 1].id);
                 const isRunningThis = activeTimerId === item.id;
+                const quizRes = quizResultByItem[item.id];
+
                 return (
-                  <div key={item.id} className="quiz-box between">
-                    <div>
-                      <strong>{item.title}</strong>{' '}
-                      <span className="badge">
-                        {item.kind === 'TIMER' ? `${item.durationSeconds}s` : 'Tarea'}
-                      </span>
+                  <div
+                    key={item.id}
+                    className="quiz-box"
+                    style={{ opacity: unlocked ? 1 : 0.55 }}
+                  >
+                    <div className="between">
+                      <div>
+                        <strong>
+                          Fase {idx + 1}: {item.title}
+                        </strong>{' '}
+                        <span className="badge">
+                          {item.kind === 'TIMER'
+                            ? `${item.durationSeconds}s`
+                            : item.kind === 'QUIZ'
+                              ? `Quiz · mín ${item.minPassPercent ?? 70}%`
+                              : item.kind === 'EVIDENCE'
+                                ? 'Evidencia'
+                                : 'Tarea'}
+                        </span>
+                      </div>
+                      {done ? (
+                        <span className="badge active">Completado</span>
+                      ) : !unlocked ? (
+                        <span className="badge">🔒 Bloqueado</span>
+                      ) : null}
                     </div>
-                    {done ? (
-                      <span className="badge active">Completado</span>
-                    ) : item.kind === 'CHECKLIST' ? (
-                      <button
-                        type="button"
-                        className="secondary"
-                        onClick={() => setCompletedIds((prev) => [...prev, item.id])}
-                      >
-                        Marcar hecha
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="primary"
-                        disabled={activeTimerId !== null}
-                        onClick={() => {
-                          setActiveTimerId(item.id);
-                          setSecondsLeft(item.durationSeconds ?? 10);
-                        }}
-                      >
-                        {isRunningThis ? 'Corriendo...' : 'Iniciar timer'}
-                      </button>
-                    )}
+
+                    {unlocked && !done && item.kind === 'CHECKLIST' ? (
+                      <div style={{ marginTop: '0.6rem' }}>
+                        <button
+                          type="button"
+                          className="secondary"
+                          onClick={() => setCompletedIds((prev) => [...prev, item.id])}
+                        >
+                          Marcar fase completada
+                        </button>
+                      </div>
+                    ) : null}
+
+                    {unlocked && !done && item.kind === 'TIMER' ? (
+                      <div style={{ marginTop: '0.6rem' }}>
+                        <button
+                          type="button"
+                          className="primary"
+                          disabled={activeTimerId !== null}
+                          onClick={() => {
+                            setActiveTimerId(item.id);
+                            setSecondsLeft(item.durationSeconds ?? 10);
+                          }}
+                        >
+                          {isRunningThis ? 'Temporizador en curso...' : 'Iniciar temporizador'}
+                        </button>
+                      </div>
+                    ) : null}
+
+                    {unlocked && !done && item.kind === 'EVIDENCE' ? (
+                      <div style={{ marginTop: '0.6rem' }}>
+                        <div className="field" style={{ marginBottom: '0.5rem' }}>
+                          <label htmlFor={`tq-ev-${item.id}`}>Evidencia / resumen</label>
+                          <textarea
+                            id={`tq-ev-${item.id}`}
+                            value={evidenceByItem[item.id] ?? ''}
+                            onChange={(e) =>
+                              setEvidenceByItem((prev) => ({ ...prev, [item.id]: e.target.value }))
+                            }
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          className="secondary"
+                          disabled={!evidenceByItem[item.id]?.trim()}
+                          onClick={() => setCompletedIds((prev) => [...prev, item.id])}
+                        >
+                          Completar evidencia
+                        </button>
+                      </div>
+                    ) : null}
+
+                    {unlocked && !done && item.kind === 'QUIZ' && item.quizPayload ? (
+                      <div style={{ marginTop: '0.75rem' }}>
+                        {quizRes && !quizRes.passed ? (
+                          <div className="alert error">
+                            Obtuviste <strong>{quizRes.percent}%</strong>. Necesitas al menos{' '}
+                            <strong>{quizRes.minPassPercent}%</strong> para desbloquear la siguiente fase.
+                            Revisa tus respuestas e intenta nuevamente.
+                          </div>
+                        ) : null}
+
+                        {item.quizPayload.questions.map((q, qIdx) => {
+                          const ans = quizAnswersByItem[item.id]?.[q.id] ?? { questionId: q.id };
+                          const setAns = (next: QuizAnswer) =>
+                            setQuizAnswersByItem((prev) => ({
+                              ...prev,
+                              [item.id]: { ...(prev[item.id] ?? {}), [q.id]: next },
+                            }));
+
+                          return (
+                            <div
+                              key={q.id}
+                              className="quiz-box"
+                              style={{ background: 'var(--md-surface-container-lowest)' }}
+                            >
+                              <p style={{ marginTop: 0, fontWeight: 700 }}>
+                                {qIdx + 1}. {q.prompt} ({q.points} pts)
+                              </p>
+                              {q.kind === 'MULTIPLE_CHOICE' ? (
+                                q.options.map((opt, optIdx) => (
+                                  <label key={optIdx} className="inline-check">
+                                    <input
+                                      type="radio"
+                                      name={`tq-q-${item.id}-${q.id}`}
+                                      checked={ans.selectedOptionIndex === optIdx}
+                                      onChange={() => setAns({ questionId: q.id, selectedOptionIndex: optIdx })}
+                                    />
+                                    {opt}
+                                  </label>
+                                ))
+                              ) : null}
+                              {q.kind === 'TRUE_FALSE' ? (
+                                <>
+                                  <label className="inline-check">
+                                    <input
+                                      type="radio"
+                                      name={`tq-q-${item.id}-${q.id}`}
+                                      checked={ans.selectedBoolean === true}
+                                      onChange={() => setAns({ questionId: q.id, selectedBoolean: true })}
+                                    />
+                                    Verdadero
+                                  </label>
+                                  <label className="inline-check">
+                                    <input
+                                      type="radio"
+                                      name={`tq-q-${item.id}-${q.id}`}
+                                      checked={ans.selectedBoolean === false}
+                                      onChange={() => setAns({ questionId: q.id, selectedBoolean: false })}
+                                    />
+                                    Falso
+                                  </label>
+                                </>
+                              ) : null}
+                              {q.kind === 'OPEN_TEXT' ? (
+                                <textarea
+                                  aria-label={q.prompt}
+                                  value={ans.textAnswer ?? ''}
+                                  onChange={(e) => setAns({ questionId: q.id, textAnswer: e.target.value })}
+                                />
+                              ) : null}
+                            </div>
+                          );
+                        })}
+
+                        <button
+                          type="button"
+                          className="primary"
+                          onClick={() => void handleVerifyQuizPhase(item.id)}
+                        >
+                          Verificar cuestionario (mín {item.minPassPercent ?? 70}%)
+                        </button>
+                      </div>
+                    ) : null}
                   </div>
                 );
               })}
@@ -353,7 +537,7 @@ export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: Tim
                   disabled={!allCompleted}
                   onClick={() => void handleFinish()}
                 >
-                  Finalizar y enviar a revisión
+                  Reclamar recompensa (+{goal.rewardCoins} 🪙)
                 </button>
               </div>
             </div>
@@ -372,7 +556,7 @@ export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: Tim
 
           {status === 'COMPLETED' ? (
             <div className="alert success">
-              ¡Time Quest completado y enviado a revisión manual!
+              ¡Time Quest completado! Tu solicitud de recompensa fue enviada a revisión manual.
             </div>
           ) : null}
         </div>

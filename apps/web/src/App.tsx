@@ -15,6 +15,14 @@ import { useRealtimeEvents, type LiveEvent } from './lib/useRealtimeEvents';
 import type { AuthUser, NotificationItem, WorkspaceDetail, WorkspaceSummary } from './types';
 
 type Tab = 'goals' | 'rewards' | 'wallet' | 'institution' | 'profile' | 'admin';
+type ThemeMode = 'system' | 'light' | 'dark';
+
+const THEME_STORAGE_KEY = 'goldygoals_theme';
+
+function getInitialTheme(): ThemeMode {
+  const stored = localStorage.getItem(THEME_STORAGE_KEY);
+  return stored === 'light' || stored === 'dark' ? stored : 'system';
+}
 
 export function App() {
   const [user, setUser] = useState<AuthUser | null>(null);
@@ -23,6 +31,21 @@ export function App() {
   const [detail, setDetail] = useState<WorkspaceDetail | null>(null);
   const [tab, setTab] = useState<Tab>('goals');
   const [loading, setLoading] = useState(true);
+  const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
+
+  useEffect(() => {
+    if (theme === 'system') {
+      delete document.documentElement.dataset.theme;
+      localStorage.removeItem(THEME_STORAGE_KEY);
+    } else {
+      document.documentElement.dataset.theme = theme;
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    }
+  }, [theme]);
+
+  const cycleTheme = () => {
+    setTheme((prev) => (prev === 'system' ? 'dark' : prev === 'dark' ? 'light' : 'system'));
+  };
 
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
@@ -197,9 +220,10 @@ export function App() {
     <div className="app-shell">
       <header className="topbar">
         <div className="brand">
-          <span>🪙 GoldyGoals</span>
+          <img src="/logo.jpg" alt="Logo GoldyGoals" className="app-logo" />
+          <span>GoldyGoals</span>
           {activeSummary ? (
-            <span className="coin-pill">{activeSummary.membership.coinBalance} GoldyCoins</span>
+            <span className="coin-pill">🪙 {activeSummary.membership.coinBalance} GoldyCoins</span>
           ) : null}
         </div>
 
@@ -231,6 +255,16 @@ export function App() {
             unreadCount={unreadCount}
             onRefresh={loadNotifications}
           />
+
+          <button
+            type="button"
+            className="secondary"
+            onClick={cycleTheme}
+            title={`Tema: ${theme === 'system' ? 'Sistema' : theme === 'dark' ? 'Oscuro' : 'Claro'}`}
+            aria-label={`Cambiar tema (actual: ${theme})`}
+          >
+            {theme === 'dark' ? '🌙' : theme === 'light' ? '☀️' : '🌓'}
+          </button>
 
           <button
             type="button"

@@ -55,7 +55,8 @@ export function AuthView({ onSuccess }: AuthViewProps) {
     <main className="auth-wrap">
       <div className="card">
         <div style={{ textAlign: 'center', marginBottom: '1.25rem' }}>
-          <span className="coin-pill">🪙 GoldyGoals</span>
+          <img src="/logo.jpg" alt="Logo GoldyGoals" className="app-logo-hero" />
+          <span className="coin-pill">GoldyGoals</span>
           <h1 style={{ margin: '0.65rem 0 0.25rem', fontSize: '1.55rem' }}>
             {mode === 'login' ? 'Iniciar sesión' : 'Crear cuenta'}
           </h1>

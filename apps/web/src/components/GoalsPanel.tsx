@@ -4,12 +4,18 @@ import type {
   GoalItem,
   QuestPayload,
   QuizAnswer,
-  QuizQuestion,
   SubmissionItem,
   TimeQuestItem,
   WorkspaceDetail,
 } from '../types';
 import { Modal } from './Modal';
+import {
+  fromQuizPayload,
+  makeEmptyQuestion,
+  QuizQuestionsEditor,
+  toQuizPayload,
+  type DraftQuestion,
+} from './QuizQuestionsEditor';
 import { TimeQuestRunner } from './TimeQuestRunner';
 
 interface GoalsPanelProps {
@@ -18,36 +24,23 @@ interface GoalsPanelProps {
   onWalletUpdated: () => Promise<void>;
 }
 
-type DraftQuestion = {
+type DraftQuestItem = {
   id: string;
-  kind: 'MULTIPLE_CHOICE' | 'TRUE_FALSE' | 'OPEN_TEXT';
-  prompt: string;
-  points: number;
-  optionsText: string;
-  correctOptionIndex: number;
-  correctBoolean: boolean;
-  expectedAnswer: string;
+  title: string;
+  kind: TimeQuestItem['kind'];
+  durationSeconds: number;
+  minPassPercent: number;
+  questions: DraftQuestion[];
 };
 
-function makeEmptyQuestion(idx: number): DraftQuestion {
-  return {
-    id: `q${idx}`,
-    kind: 'MULTIPLE_CHOICE',
-    prompt: '',
-    points: 10,
-    optionsText: 'Opción A\nOpción B',
-    correctOptionIndex: 0,
-    correctBoolean: true,
-    expectedAnswer: '',
-  };
-}
-
-function makeEmptyQuestItem(idx: number): TimeQuestItem {
+function makeEmptyQuestItem(idx: number): DraftQuestItem {
   return {
     id: `t${idx}`,
     title: '',
     kind: 'TIMER',
     durationSeconds: 300,
+    minPassPercent: 70,
+    questions: [makeEmptyQuestion(1)],
   };
 }
 
@@ -69,9 +62,10 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
   const [groupId, setGroupId] = useState('');
   const [isRepeatable, setIsRepeatable] = useState(false);
   const [questions, setQuestions] = useState<DraftQuestion[]>([makeEmptyQuestion(1)]);
+  const [sequential, setSequential] = useState(true);
   const [strictFocus, setStrictFocus] = useState(true);
   const [graceSeconds, setGraceSeconds] = useState(0);
-  const [questItems, setQuestItems] = useState<TimeQuestItem[]>([makeEmptyQuestItem(1)]);
+  const [questItems, setQuestItems] = useState<DraftQuestItem[]>([makeEmptyQuestItem(1)]);
 
   // Delete confirmation modal
   const [confirmDeleteGoal, setConfirmDeleteGoal] = useState<GoalItem | null>(null);
@@ -126,6 +120,7 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
     setGroupId('');
     setIsRepeatable(false);
     setQuestions([makeEmptyQuestion(1)]);
+    setSequential(true);
     setStrictFocus(true);
     setGraceSeconds(0);
     setQuestItems([makeEmptyQuestItem(1)]);
@@ -140,27 +135,23 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
     setRewardCoins(g.rewardCoins);
     setGroupId(g.groupId ?? '');
     setIsRepeatable(g.isRepeatable);
-    if (g.quizPayload?.questions?.length) {
-      setQuestions(
-        g.quizPayload.questions.map((q) => ({
-          id: q.id,
-          kind: q.kind,
-          prompt: q.prompt,
-          points: q.points,
-          optionsText: q.kind === 'MULTIPLE_CHOICE' ? q.options.join('\n') : 'Opción A\nOpción B',
-          correctOptionIndex: q.kind === 'MULTIPLE_CHOICE' ? (q.correctOptionIndex ?? 0) : 0,
-          correctBoolean: q.kind === 'TRUE_FALSE' ? (q.correctBoolean ?? true) : true,
-          expectedAnswer: q.kind === 'OPEN_TEXT' ? (q.expectedAnswer ?? '') : '',
+    setQuestions(fromQuizPayload(g.quizPayload));
+    if (g.questPayload) {
+      setSequential(g.questPayload.sequential ?? true);
+      setStrictFocus(g.questPayload.strictFocus);
+      setGraceSeconds(g.questPayload.graceSeconds);
+      setQuestItems(
+        g.questPayload.items.map((it) => ({
+          id: it.id,
+          title: it.title,
+          kind: it.kind,
+          durationSeconds: it.durationSeconds ?? 300,
+          minPassPercent: it.minPassPercent ?? 70,
+          questions: fromQuizPayload(it.quizPayload),
         })),
       );
     } else {
-      setQuestions([makeEmptyQuestion(1)]);
-    }
-    if (g.questPayload) {
-      setStrictFocus(g.questPayload.strictFocus);
-      setGraceSeconds(g.questPayload.graceSeconds);
-      setQuestItems(g.questPayload.items);
-    } else {
+      setSequential(true);
       setStrictFocus(true);
       setGraceSeconds(0);
       setQuestItems([makeEmptyQuestItem(1)]);
@@ -173,61 +164,21 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
     setError(null);
     setNotice(null);
     try {
-      let quizPayload:
-        | {
-            sourceMeta: { provider: 'MANUAL' };
-            questions: QuizQuestion[];
-          }
-        | undefined;
-
-      if (type === 'QUIZ') {
-        quizPayload = {
-          sourceMeta: { provider: 'MANUAL' },
-          questions: questions.map((q) => {
-            if (q.kind === 'MULTIPLE_CHOICE') {
-              const options = q.optionsText
-                .split('\n')
-                .map((s) => s.trim())
-                .filter(Boolean);
-              return {
-                id: q.id,
-                kind: 'MULTIPLE_CHOICE',
-                prompt: q.prompt,
-                points: q.points,
-                options,
-                correctOptionIndex: Math.min(q.correctOptionIndex, Math.max(0, options.length - 1)),
-              };
-            }
-            if (q.kind === 'TRUE_FALSE') {
-              return {
-                id: q.id,
-                kind: 'TRUE_FALSE',
-                prompt: q.prompt,
-                points: q.points,
-                correctBoolean: q.correctBoolean,
-              };
-            }
-            return {
-              id: q.id,
-              kind: 'OPEN_TEXT',
-              prompt: q.prompt,
-              points: q.points,
-              expectedAnswer: q.expectedAnswer.trim() || undefined,
-            };
-          }),
-        };
-      }
+      const quizPayload = type === 'QUIZ' ? toQuizPayload(questions) : undefined;
 
       let questPayload: QuestPayload | undefined;
       if (type === 'TIME_QUEST') {
         questPayload = {
+          sequential,
           strictFocus,
           graceSeconds,
           items: questItems.map((it) => ({
             id: it.id,
             title: it.title,
             kind: it.kind,
-            durationSeconds: it.kind === 'TIMER' ? Number(it.durationSeconds ?? 60) : null,
+            durationSeconds: it.kind === 'TIMER' ? Number(it.durationSeconds || 60) : null,
+            minPassPercent: it.kind === 'QUIZ' ? Number(it.minPassPercent ?? 70) : null,
+            quizPayload: it.kind === 'QUIZ' ? toQuizPayload(it.questions) : null,
           })),
         };
       }
@@ -727,6 +678,14 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
                 <label className="inline-check">
                   <input
                     type="checkbox"
+                    checked={sequential}
+                    onChange={(e) => setSequential(e.target.checked)}
+                  />
+                  Desbloquear fases secuencialmente (una tras otra)
+                </label>
+                <label className="inline-check">
+                  <input
+                    type="checkbox"
                     checked={strictFocus}
                     onChange={(e) => setStrictFocus(e.target.checked)}
                   />
@@ -748,7 +707,7 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
               </div>
 
               <div className="between" style={{ marginBottom: '0.5rem' }}>
-                <strong>Repertorio del Time Quest</strong>
+                <strong>Fases del Time Quest</strong>
                 <button
                   type="button"
                   className="secondary"
@@ -756,14 +715,14 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
                     setQuestItems((prev) => [...prev, makeEmptyQuestItem(prev.length + 1)])
                   }
                 >
-                  + Agregar paso
+                  + Agregar fase
                 </button>
               </div>
 
               {questItems.map((it, idx) => (
                 <div key={it.id} className="quiz-box">
                   <div className="between" style={{ marginBottom: '0.4rem' }}>
-                    <strong>Paso #{idx + 1}</strong>
+                    <strong>Fase #{idx + 1}</strong>
                     {questItems.length > 1 ? (
                       <button
                         type="button"
@@ -776,27 +735,25 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
                     ) : null}
                   </div>
                   <div className="field">
-                    <label htmlFor={`tq-kind-${idx}`}>Tipo de paso</label>
+                    <label htmlFor={`tq-kind-${idx}`}>Tipo de fase</label>
                     <select
                       id={`tq-kind-${idx}`}
                       value={it.kind}
                       onChange={(e) => {
                         const kind = e.target.value as TimeQuestItem['kind'];
                         setQuestItems((prev) =>
-                          prev.map((row, i) =>
-                            i === idx
-                              ? { ...row, kind, durationSeconds: kind === 'TIMER' ? row.durationSeconds || 60 : null }
-                              : row,
-                          ),
+                          prev.map((row, i) => (i === idx ? { ...row, kind } : row)),
                         );
                       }}
                     >
                       <option value="TIMER">Temporizador en foco (TIMER)</option>
-                      <option value="CHECKLIST">Tarea de checklist (CHECKLIST)</option>
+                      <option value="QUIZ">Cuestionario con % mínimo (QUIZ)</option>
+                      <option value="EVIDENCE">Tarea con evidencia (EVIDENCE)</option>
+                      <option value="CHECKLIST">Checklist simple (CHECKLIST)</option>
                     </select>
                   </div>
                   <div className="field">
-                    <label htmlFor={`tq-title-${idx}`}>Nombre del paso</label>
+                    <label htmlFor={`tq-title-${idx}`}>Nombre de la fase</label>
                     <input
                       id={`tq-title-${idx}`}
                       required
@@ -810,18 +767,51 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
                   </div>
                   {it.kind === 'TIMER' ? (
                     <div className="field" style={{ marginBottom: 0 }}>
-                      <label htmlFor={`tq-dur-${idx}`}>Duración (segundos, mínimo 5)</label>
+                      <label htmlFor={`tq-dur-${idx}`}>Duración (segundos, ej. 3600 = 1 hora)</label>
                       <input
                         id={`tq-dur-${idx}`}
                         type="number"
                         min={5}
                         max={14400}
                         required
-                        value={it.durationSeconds ?? 60}
+                        value={it.durationSeconds}
                         onChange={(e) =>
                           setQuestItems((prev) =>
                             prev.map((row, i) =>
                               i === idx ? { ...row, durationSeconds: Number(e.target.value) } : row,
+                            ),
+                          )
+                        }
+                      />
+                    </div>
+                  ) : null}
+                  {it.kind === 'QUIZ' ? (
+                    <div style={{ marginTop: '0.5rem' }}>
+                      <div className="field">
+                        <label htmlFor={`tq-pass-${idx}`}>Porcentaje mínimo de éxito (%)</label>
+                        <input
+                          id={`tq-pass-${idx}`}
+                          type="number"
+                          min={0}
+                          max={100}
+                          required
+                          value={it.minPassPercent}
+                          onChange={(e) =>
+                            setQuestItems((prev) =>
+                              prev.map((row, i) =>
+                                i === idx ? { ...row, minPassPercent: Number(e.target.value) } : row,
+                              ),
+                            )
+                          }
+                        />
+                      </div>
+                      <QuizQuestionsEditor
+                        idPrefix={`tq-${idx}`}
+                        questions={it.questions}
+                        onChange={(nextQuestions) =>
+                          setQuestItems((prev) =>
+                            prev.map((row, i) =>
+                              i === idx ? { ...row, questions: nextQuestions } : row,
                             ),
                           )
                         }
@@ -834,153 +824,11 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
           ) : null}
 
           {type === 'QUIZ' ? (
-            <div>
-              <div className="between" style={{ marginBottom: '0.5rem' }}>
-                <strong>Preguntas y respuestas correctas</strong>
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={() =>
-                    setQuestions((prev) => [...prev, makeEmptyQuestion(prev.length + 1)])
-                  }
-                >
-                  + Agregar pregunta
-                </button>
-              </div>
-
-              {questions.map((q, idx) => (
-                <div key={q.id} className="quiz-box">
-                  <div className="between" style={{ marginBottom: '0.5rem' }}>
-                    <strong>Pregunta #{idx + 1}</strong>
-                    {questions.length > 1 ? (
-                      <button
-                        type="button"
-                        className="danger"
-                        style={{ minHeight: '34px', padding: '0.25rem 0.6rem' }}
-                        onClick={() =>
-                          setQuestions((prev) => prev.filter((_, i) => i !== idx))
-                        }
-                      >
-                        Quitar
-                      </button>
-                    ) : null}
-                  </div>
-
-                  <div className="field">
-                    <label htmlFor={`q-kind-${idx}`}>Formato</label>
-                    <select
-                      id={`q-kind-${idx}`}
-                      value={q.kind}
-                      onChange={(e) => {
-                        const kind = e.target.value as DraftQuestion['kind'];
-                        setQuestions((prev) =>
-                          prev.map((item, i) => (i === idx ? { ...item, kind } : item)),
-                        );
-                      }}
-                    >
-                      <option value="MULTIPLE_CHOICE">Opción múltiple</option>
-                      <option value="TRUE_FALSE">Verdadero / Falso</option>
-                      <option value="OPEN_TEXT">Respuesta abierta</option>
-                    </select>
-                  </div>
-
-                  <div className="field">
-                    <label htmlFor={`q-prompt-${idx}`}>Enunciado</label>
-                    <input
-                      id={`q-prompt-${idx}`}
-                      required
-                      value={q.prompt}
-                      onChange={(e) =>
-                        setQuestions((prev) =>
-                          prev.map((item, i) =>
-                            i === idx ? { ...item, prompt: e.target.value } : item,
-                          ),
-                        )
-                      }
-                    />
-                  </div>
-
-                  {q.kind === 'MULTIPLE_CHOICE' ? (
-                    <>
-                      <div className="field">
-                        <label htmlFor={`q-opts-${idx}`}>Opciones (una por línea)</label>
-                        <textarea
-                          id={`q-opts-${idx}`}
-                          required
-                          value={q.optionsText}
-                          onChange={(e) =>
-                            setQuestions((prev) =>
-                              prev.map((item, i) =>
-                                i === idx ? { ...item, optionsText: e.target.value } : item,
-                              ),
-                            )
-                          }
-                        />
-                      </div>
-                      <div className="field">
-                        <label htmlFor={`q-correct-idx-${idx}`}>
-                          Índice de respuesta correcta (0 = primera línea)
-                        </label>
-                        <input
-                          id={`q-correct-idx-${idx}`}
-                          type="number"
-                          min={0}
-                          value={q.correctOptionIndex}
-                          onChange={(e) =>
-                            setQuestions((prev) =>
-                              prev.map((item, i) =>
-                                i === idx
-                                  ? { ...item, correctOptionIndex: Number(e.target.value) }
-                                  : item,
-                              ),
-                            )
-                          }
-                        />
-                      </div>
-                    </>
-                  ) : null}
-
-                  {q.kind === 'TRUE_FALSE' ? (
-                    <div className="field">
-                      <label htmlFor={`q-tf-${idx}`}>Respuesta correcta</label>
-                      <select
-                        id={`q-tf-${idx}`}
-                        value={q.correctBoolean ? 'true' : 'false'}
-                        onChange={(e) =>
-                          setQuestions((prev) =>
-                            prev.map((item, i) =>
-                              i === idx
-                                ? { ...item, correctBoolean: e.target.value === 'true' }
-                                : item,
-                            ),
-                          )
-                        }
-                      >
-                        <option value="true">Verdadero</option>
-                        <option value="false">Falso</option>
-                      </select>
-                    </div>
-                  ) : null}
-
-                  {q.kind === 'OPEN_TEXT' ? (
-                    <div className="field">
-                      <label htmlFor={`q-open-${idx}`}>Respuesta esperada de referencia</label>
-                      <input
-                        id={`q-open-${idx}`}
-                        value={q.expectedAnswer}
-                        onChange={(e) =>
-                          setQuestions((prev) =>
-                            prev.map((item, i) =>
-                              i === idx ? { ...item, expectedAnswer: e.target.value } : item,
-                            ),
-                          )
-                        }
-                      />
-                    </div>
-                  ) : null}
-                </div>
-              ))}
-            </div>
+            <QuizQuestionsEditor
+              idPrefix="goal-quiz"
+              questions={questions}
+              onChange={setQuestions}
+            />
           ) : null}
 
           <button type="submit" className="primary" style={{ width: '100%' }}>

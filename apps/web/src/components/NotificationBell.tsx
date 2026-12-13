@@ -53,8 +53,9 @@ export function NotificationBell({ items, unreadCount, onRefresh }: Notification
                 className="quiz-box"
                 style={{
                   marginBottom: 0,
-                  borderColor: n.isRead ? 'var(--border)' : 'var(--gold)',
-                  background: n.isRead ? '#ffffff' : '#fffbeb',
+                  borderColor: n.isRead ? 'var(--md-outline-variant)' : 'var(--md-secondary)',
+                  background: n.isRead ? 'var(--md-surface-container-lowest)' : 'var(--md-secondary-container)',
+                  color: n.isRead ? 'var(--md-on-surface)' : 'var(--md-on-secondary-container)',
                 }}
               >
                 <div className="between">
