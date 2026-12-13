@@ -33,6 +33,23 @@ type DraftQuestItem = {
   questions: DraftQuestion[];
 };
 
+function splitSeconds(totalSeconds: number): { hours: number; minutes: number; seconds: number } {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const hours = Math.floor(safe / 3600);
+  const minutes = Math.floor((safe % 3600) / 60);
+  const seconds = safe % 60;
+  return { hours, minutes, seconds };
+}
+
+function formatTotalSeconds(totalSeconds: number): string {
+  const { hours, minutes, seconds } = splitSeconds(totalSeconds);
+  const parts: string[] = [];
+  if (hours > 0) parts.push(`${hours}h`);
+  if (minutes > 0 || hours > 0) parts.push(`${minutes}m`);
+  parts.push(`${seconds}s`);
+  return parts.join(' ');
+}
+
 function makeEmptyQuestItem(idx: number): DraftQuestItem {
   return {
     id: `t${idx}`,
@@ -176,7 +193,7 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
             id: it.id,
             title: it.title,
             kind: it.kind,
-            durationSeconds: it.kind === 'TIMER' ? Number(it.durationSeconds || 60) : null,
+            durationSeconds: it.kind === 'TIMER' ? Math.min(14_400, Math.max(5, Number(it.durationSeconds || 5))) : null,
             minPassPercent: it.kind === 'QUIZ' ? Number(it.minPassPercent ?? 70) : null,
             quizPayload: it.kind === 'QUIZ' ? toQuizPayload(it.questions) : null,
           })),
@@ -766,24 +783,73 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
                     />
                   </div>
                   {it.kind === 'TIMER' ? (
-                    <div className="field" style={{ marginBottom: 0 }}>
-                      <label htmlFor={`tq-dur-${idx}`}>Duración (segundos, ej. 3600 = 1 hora)</label>
-                      <input
-                        id={`tq-dur-${idx}`}
-                        type="number"
-                        min={5}
-                        max={14400}
-                        required
-                        value={it.durationSeconds}
-                        onChange={(e) =>
+                    <fieldset
+                      style={{
+                        border: '1px solid var(--md-outline-variant)',
+                        borderRadius: '14px',
+                        padding: '0.75rem',
+                        margin: 0,
+                      }}
+                    >
+                      <legend style={{ fontWeight: 700, fontSize: '0.88rem', padding: '0 0.35rem' }}>
+                        Duración del temporizador ({formatTotalSeconds(it.durationSeconds)})
+                      </legend>
+                      {(() => {
+                        const { hours, minutes, seconds } = splitSeconds(it.durationSeconds);
+                        const setHms = (h: number, m: number, s: number) => {
+                          const clampedH = Math.min(4, Math.max(0, h));
+                          const clampedM = Math.min(59, Math.max(0, m));
+                          const clampedS = Math.min(59, Math.max(0, s));
+                          const total = Math.min(14_400, clampedH * 3600 + clampedM * 60 + clampedS);
                           setQuestItems((prev) =>
-                            prev.map((row, i) =>
-                              i === idx ? { ...row, durationSeconds: Number(e.target.value) } : row,
-                            ),
-                          )
-                        }
-                      />
-                    </div>
+                            prev.map((row, i) => (i === idx ? { ...row, durationSeconds: total } : row)),
+                          );
+                        };
+
+                        return (
+                          <div className="row">
+                            <div className="field" style={{ flex: '1 1 85px', marginBottom: 0 }}>
+                              <label htmlFor={`tq-h-${idx}`}>Horas</label>
+                              <input
+                                id={`tq-h-${idx}`}
+                                type="number"
+                                min={0}
+                                max={4}
+                                value={hours}
+                                onChange={(e) => setHms(Number(e.target.value) || 0, minutes, seconds)}
+                              />
+                            </div>
+                            <div className="field" style={{ flex: '1 1 85px', marginBottom: 0 }}>
+                              <label htmlFor={`tq-m-${idx}`}>Minutos</label>
+                              <input
+                                id={`tq-m-${idx}`}
+                                type="number"
+                                min={0}
+                                max={59}
+                                value={minutes}
+                                onChange={(e) => setHms(hours, Number(e.target.value) || 0, seconds)}
+                              />
+                            </div>
+                            <div className="field" style={{ flex: '1 1 85px', marginBottom: 0 }}>
+                              <label htmlFor={`tq-s-${idx}`}>Segundos</label>
+                              <input
+                                id={`tq-s-${idx}`}
+                                type="number"
+                                min={0}
+                                max={59}
+                                value={seconds}
+                                onChange={(e) => setHms(hours, minutes, Number(e.target.value) || 0)}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })()}
+                      {it.durationSeconds < 5 ? (
+                        <p className="muted" style={{ color: 'var(--md-error)', margin: '0.4rem 0 0', fontSize: '0.82rem' }}>
+                          Mínimo 5 segundos en total (se ajustará a 5s si es menor).
+                        </p>
+                      ) : null}
+                    </fieldset>
                   ) : null}
                   {it.kind === 'QUIZ' ? (
                     <div style={{ marginTop: '0.5rem' }}>

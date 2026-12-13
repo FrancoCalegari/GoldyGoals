@@ -5,7 +5,7 @@ export type DraftQuestion = {
   kind: 'MULTIPLE_CHOICE' | 'TRUE_FALSE' | 'OPEN_TEXT';
   prompt: string;
   points: number;
-  optionsText: string;
+  options: string[];
   correctOptionIndex: number;
   correctBoolean: boolean;
   expectedAnswer: string;
@@ -17,7 +17,7 @@ export function makeEmptyQuestion(idx: number): DraftQuestion {
     kind: 'MULTIPLE_CHOICE',
     prompt: '',
     points: 10,
-    optionsText: 'Opción A\nOpción B',
+    options: ['', ''],
     correctOptionIndex: 0,
     correctBoolean: true,
     expectedAnswer: '',
@@ -31,7 +31,7 @@ export function fromQuizPayload(payload?: QuizPayload | null): DraftQuestion[] {
     kind: q.kind,
     prompt: q.prompt,
     points: q.points,
-    optionsText: q.kind === 'MULTIPLE_CHOICE' ? q.options.join('\n') : 'Opción A\nOpción B',
+    options: q.kind === 'MULTIPLE_CHOICE' && q.options.length >= 2 ? [...q.options] : ['', ''],
     correctOptionIndex: q.kind === 'MULTIPLE_CHOICE' ? (q.correctOptionIndex ?? 0) : 0,
     correctBoolean: q.kind === 'TRUE_FALSE' ? (q.correctBoolean ?? true) : true,
     expectedAnswer: q.kind === 'OPEN_TEXT' ? (q.expectedAnswer ?? '') : '',
@@ -46,17 +46,24 @@ export function toQuizPayload(questions: DraftQuestion[]): {
     sourceMeta: { provider: 'MANUAL' },
     questions: questions.map((q) => {
       if (q.kind === 'MULTIPLE_CHOICE') {
-        const options = q.optionsText
-          .split('\n')
-          .map((s) => s.trim())
-          .filter(Boolean);
+        const cleaned: string[] = [];
+        let mappedCorrectIndex = 0;
+        q.options.forEach((rawOpt, rawIdx) => {
+          const opt = rawOpt.trim();
+          if (opt) {
+            if (rawIdx === q.correctOptionIndex) {
+              mappedCorrectIndex = cleaned.length;
+            }
+            cleaned.push(opt);
+          }
+        });
         return {
           id: q.id,
           kind: 'MULTIPLE_CHOICE',
           prompt: q.prompt,
           points: q.points,
-          options,
-          correctOptionIndex: Math.min(q.correctOptionIndex, Math.max(0, options.length - 1)),
+          options: cleaned,
+          correctOptionIndex: Math.min(mappedCorrectIndex, Math.max(0, cleaned.length - 1)),
         };
       }
       if (q.kind === 'TRUE_FALSE') {
@@ -86,6 +93,10 @@ interface QuizQuestionsEditorProps {
 }
 
 export function QuizQuestionsEditor({ idPrefix, questions, onChange }: QuizQuestionsEditorProps) {
+  const updateQuestion = (idx: number, patch: Partial<DraftQuestion>) => {
+    onChange(questions.map((item, i) => (i === idx ? { ...item, ...patch } : item)));
+  };
+
   return (
     <div>
       <div className="between" style={{ marginBottom: '0.5rem' }}>
@@ -107,7 +118,7 @@ export function QuizQuestionsEditor({ idPrefix, questions, onChange }: QuizQuest
               <button
                 type="button"
                 className="danger"
-                style={{ minHeight: '34px', padding: '0.25rem 0.6rem' }}
+                style={{ minHeight: '34px', padding: '0.25rem 0.65rem' }}
                 onClick={() => onChange(questions.filter((_, i) => i !== idx))}
               >
                 Quitar
@@ -115,20 +126,32 @@ export function QuizQuestionsEditor({ idPrefix, questions, onChange }: QuizQuest
             ) : null}
           </div>
 
-          <div className="field">
-            <label htmlFor={`${idPrefix}-kind-${idx}`}>Formato</label>
-            <select
-              id={`${idPrefix}-kind-${idx}`}
-              value={q.kind}
-              onChange={(e) => {
-                const kind = e.target.value as DraftQuestion['kind'];
-                onChange(questions.map((item, i) => (i === idx ? { ...item, kind } : item)));
-              }}
-            >
-              <option value="MULTIPLE_CHOICE">Opción múltiple</option>
-              <option value="TRUE_FALSE">Verdadero / Falso</option>
-              <option value="OPEN_TEXT">Respuesta abierta</option>
-            </select>
+          <div className="row">
+            <div className="field" style={{ flex: '2 1 200px' }}>
+              <label htmlFor={`${idPrefix}-kind-${idx}`}>Formato</label>
+              <select
+                id={`${idPrefix}-kind-${idx}`}
+                value={q.kind}
+                onChange={(e) => updateQuestion(idx, { kind: e.target.value as DraftQuestion['kind'] })}
+              >
+                <option value="MULTIPLE_CHOICE">Opción múltiple</option>
+                <option value="TRUE_FALSE">Verdadero / Falso</option>
+                <option value="OPEN_TEXT">Respuesta abierta</option>
+              </select>
+            </div>
+
+            <div className="field" style={{ flex: '1 1 100px' }}>
+              <label htmlFor={`${idPrefix}-pts-${idx}`}>Puntos</label>
+              <input
+                id={`${idPrefix}-pts-${idx}`}
+                type="number"
+                min={1}
+                max={1000}
+                required
+                value={q.points}
+                onChange={(e) => updateQuestion(idx, { points: Number(e.target.value) || 1 })}
+              />
+            </div>
           </div>
 
           <div className="field">
@@ -136,47 +159,79 @@ export function QuizQuestionsEditor({ idPrefix, questions, onChange }: QuizQuest
             <input
               id={`${idPrefix}-prompt-${idx}`}
               required
+              placeholder="Escribe la pregunta..."
               value={q.prompt}
-              onChange={(e) =>
-                onChange(questions.map((item, i) => (i === idx ? { ...item, prompt: e.target.value } : item)))
-              }
+              onChange={(e) => updateQuestion(idx, { prompt: e.target.value })}
             />
           </div>
 
           {q.kind === 'MULTIPLE_CHOICE' ? (
-            <>
-              <div className="field">
-                <label htmlFor={`${idPrefix}-opts-${idx}`}>Opciones (una por línea)</label>
-                <textarea
-                  id={`${idPrefix}-opts-${idx}`}
-                  required
-                  value={q.optionsText}
-                  onChange={(e) =>
-                    onChange(
-                      questions.map((item, i) => (i === idx ? { ...item, optionsText: e.target.value } : item)),
-                    )
-                  }
-                />
+            <fieldset
+              style={{
+                border: '1px solid var(--md-outline-variant)',
+                borderRadius: '14px',
+                padding: '0.75rem',
+                margin: 0,
+              }}
+            >
+              <legend style={{ fontWeight: 700, fontSize: '0.88rem', padding: '0 0.35rem' }}>
+                Opciones (marca el círculo de la respuesta correcta)
+              </legend>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                {q.options.map((opt, optIdx) => (
+                  <div key={optIdx} className="row" style={{ flexWrap: 'nowrap' }}>
+                    <input
+                      type="radio"
+                      name={`${idPrefix}-correct-${idx}`}
+                      aria-label={`Marcar opción ${optIdx + 1} como correcta`}
+                      checked={q.correctOptionIndex === optIdx}
+                      onChange={() => updateQuestion(idx, { correctOptionIndex: optIdx })}
+                      style={{ width: '20px', height: '20px', accentColor: 'var(--md-primary)', flexShrink: 0 }}
+                    />
+                    <input
+                      type="text"
+                      required
+                      aria-label={`Texto de opción ${optIdx + 1}`}
+                      placeholder={`Opción ${optIdx + 1}`}
+                      value={opt}
+                      onChange={(e) => {
+                        const nextOptions = q.options.map((o, oi) => (oi === optIdx ? e.target.value : o));
+                        updateQuestion(idx, { options: nextOptions });
+                      }}
+                    />
+                    {q.options.length > 2 ? (
+                      <button
+                        type="button"
+                        className="danger"
+                        aria-label={`Quitar opción ${optIdx + 1}`}
+                        style={{ minHeight: '42px', padding: '0.25rem 0.7rem', flexShrink: 0 }}
+                        onClick={() => {
+                          const nextOptions = q.options.filter((_, oi) => oi !== optIdx);
+                          let nextCorrect = q.correctOptionIndex;
+                          if (optIdx === q.correctOptionIndex) nextCorrect = 0;
+                          else if (optIdx < q.correctOptionIndex) nextCorrect -= 1;
+                          updateQuestion(idx, { options: nextOptions, correctOptionIndex: nextCorrect });
+                        }}
+                      >
+                        ✕
+                      </button>
+                    ) : null}
+                  </div>
+                ))}
               </div>
-              <div className="field" style={{ marginBottom: 0 }}>
-                <label htmlFor={`${idPrefix}-correct-idx-${idx}`}>
-                  Índice de respuesta correcta (0 = primera línea)
-                </label>
-                <input
-                  id={`${idPrefix}-correct-idx-${idx}`}
-                  type="number"
-                  min={0}
-                  value={q.correctOptionIndex}
-                  onChange={(e) =>
-                    onChange(
-                      questions.map((item, i) =>
-                        i === idx ? { ...item, correctOptionIndex: Number(e.target.value) } : item,
-                      ),
-                    )
-                  }
-                />
-              </div>
-            </>
+
+              {q.options.length < 10 ? (
+                <button
+                  type="button"
+                  className="secondary"
+                  style={{ marginTop: '0.6rem', minHeight: '38px' }}
+                  onClick={() => updateQuestion(idx, { options: [...q.options, ''] })}
+                >
+                  + Agregar opción
+                </button>
+              ) : null}
+            </fieldset>
           ) : null}
 
           {q.kind === 'TRUE_FALSE' ? (
@@ -185,13 +240,7 @@ export function QuizQuestionsEditor({ idPrefix, questions, onChange }: QuizQuest
               <select
                 id={`${idPrefix}-tf-${idx}`}
                 value={q.correctBoolean ? 'true' : 'false'}
-                onChange={(e) =>
-                  onChange(
-                    questions.map((item, i) =>
-                      i === idx ? { ...item, correctBoolean: e.target.value === 'true' } : item,
-                    ),
-                  )
-                }
+                onChange={(e) => updateQuestion(idx, { correctBoolean: e.target.value === 'true' })}
               >
                 <option value="true">Verdadero</option>
                 <option value="false">Falso</option>
@@ -205,11 +254,7 @@ export function QuizQuestionsEditor({ idPrefix, questions, onChange }: QuizQuest
               <input
                 id={`${idPrefix}-open-${idx}`}
                 value={q.expectedAnswer}
-                onChange={(e) =>
-                  onChange(
-                    questions.map((item, i) => (i === idx ? { ...item, expectedAnswer: e.target.value } : item)),
-                  )
-                }
+                onChange={(e) => updateQuestion(idx, { expectedAnswer: e.target.value })}
               />
             </div>
           ) : null}
