@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
 import { ApiError, apiRequest, uploadImage } from '../api';
 import { playSound } from '../lib/sound';
+import { showToast } from '../lib/toast';
 import type {
   ParticleEffect,
   RedemptionItem,
@@ -58,7 +59,6 @@ export function RewardsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Rew
   const [burstKey, setBurstKey] = useState(0);
 
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
 
   const myMember = workspace.myMembership;
   const canCreate =
@@ -77,7 +77,7 @@ export function RewardsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Rew
       setRewards(rw);
       setRedemptions(rd);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Error cargando premios');
+      showToast('error', err instanceof ApiError ? err.message : 'Error cargando premios');
     }
   }, [workspace.id, rarityFilter, includeInactive]);
 
@@ -94,14 +94,18 @@ export function RewardsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Rew
       const url = await uploadImage(file);
       if (target === 'logo') setLogoUrl(url);
       else setBannerUrl(url);
+      showToast('info', 'Imagen subida correctamente.');
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'No se pudo subir la imagen');
+      const msg = err instanceof ApiError ? err.message : 'No se pudo subir la imagen';
+      setError(msg);
+      showToast('error', msg);
     } finally {
       setUploadingField(null);
     }
   }
 
   function openCreateModal() {
+    setError(null);
     setEditingRewardId(null);
     setTitle('');
     setDescription('');
@@ -116,6 +120,7 @@ export function RewardsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Rew
   }
 
   function openEditModal(r: RewardItem) {
+    setError(null);
     setEditingRewardId(r.id);
     setTitle(r.title);
     setDescription(r.description);
@@ -132,7 +137,6 @@ export function RewardsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Rew
   async function handleSaveReward(e: FormEvent) {
     e.preventDefault();
     setError(null);
-    setNotice(null);
     try {
       const payload = {
         title,
@@ -151,58 +155,54 @@ export function RewardsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Rew
           method: 'PATCH',
           body: payload,
         });
-        setNotice('Premio actualizado.');
+        showToast('success', 'Premio actualizado.');
       } else {
         await apiRequest(`/workspaces/${workspace.id}/rewards`, {
           method: 'POST',
           body: { ...payload, groupId: groupId || null },
         });
-        setNotice('Premio publicado.');
+        showToast('success', 'Premio publicado.');
       }
 
       setShowRewardModal(false);
       setEditingRewardId(null);
       await loadData();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'No se pudo guardar el premio');
+      const msg = err instanceof ApiError ? err.message : 'No se pudo guardar el premio';
+      setError(msg);
+      showToast('error', msg);
     }
   }
 
   async function handleToggleRewardActive(r: RewardItem) {
-    setError(null);
-    setNotice(null);
     try {
       await apiRequest(`/workspaces/${workspace.id}/rewards/${r.id}`, {
         method: 'PATCH',
         body: { isActive: !r.isActive },
       });
-      setNotice(r.isActive ? 'Premio pausado.' : 'Premio activado.');
+      showToast('info', r.isActive ? 'Premio pausado.' : 'Premio activado.');
       await loadData();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'No se pudo actualizar el estado del premio');
+      showToast('error', err instanceof ApiError ? err.message : 'No se pudo actualizar el estado del premio');
     }
   }
 
   async function handleDeleteReward() {
     if (!confirmDeleteReward) return;
-    setError(null);
-    setNotice(null);
     try {
       await apiRequest(`/workspaces/${workspace.id}/rewards/${confirmDeleteReward.id}`, {
         method: 'DELETE',
       });
       setConfirmDeleteReward(null);
-      setNotice('Premio eliminado.');
+      showToast('success', 'Premio eliminado.');
       await loadData();
     } catch (err) {
       setConfirmDeleteReward(null);
-      setError(err instanceof ApiError ? err.message : 'No se pudo eliminar el premio');
+      showToast('error', err instanceof ApiError ? err.message : 'No se pudo eliminar el premio');
     }
   }
 
   async function handleRedeem(reward: RewardItem) {
-    setError(null);
-    setNotice(null);
     try {
       await apiRequest(`/workspaces/${workspace.id}/rewards/${reward.id}/redeem`, {
         method: 'POST',
@@ -216,23 +216,22 @@ export function RewardsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Rew
         setBurstKey((k) => k + 1);
       }
       playSound('new_reward');
-      setNotice(`Canjeaste "${reward.title}" por ${reward.costCoins} GoldyCoins.`);
+      showToast('success', `Canjeaste "${reward.title}" por ${reward.costCoins} GoldyCoins.`);
       await loadData();
       await onWalletUpdated();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'No se pudo canjear el premio');
+      showToast('error', err instanceof ApiError ? err.message : 'No se pudo canjear el premio');
     }
   }
 
   async function handleRedemptionAction(red: RedemptionItem, status: 'DELIVERED' | 'CANCELLED') {
-    setError(null);
-    setNotice(null);
     try {
       await apiRequest(`/workspaces/${workspace.id}/redemptions/${red.id}`, {
         method: 'PATCH',
         body: { status },
       });
-      setNotice(
+      showToast(
+        status === 'DELIVERED' ? 'success' : 'info',
         status === 'DELIVERED'
           ? 'Premio marcado como entregado.'
           : 'Canje cancelado y GoldyCoins reembolsadas.',
@@ -240,7 +239,7 @@ export function RewardsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Rew
       await loadData();
       await onWalletUpdated();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'No se pudo actualizar el canje');
+      showToast('error', err instanceof ApiError ? err.message : 'No se pudo actualizar el canje');
     }
   }
 
@@ -288,9 +287,6 @@ export function RewardsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Rew
           ) : null}
         </div>
       </div>
-
-      {error ? <div className="alert error">{error}</div> : null}
-      {notice ? <div className="alert success">{notice}</div> : null}
 
       <div className="grid">
         {rewards.map((r) => {
@@ -471,6 +467,7 @@ export function RewardsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Rew
         }}
       >
         <form onSubmit={handleSaveReward}>
+          {error ? <div className="alert error">{error}</div> : null}
           {workspace.type === 'INSTITUTION' ? (
             <div className="field">
               <label htmlFor="rew-group">Curso / Taller (opcional)</label>

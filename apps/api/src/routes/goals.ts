@@ -13,12 +13,15 @@ import {
   type QuizPayload,
 } from '../lib/quiz.ts';
 import {
+  createInitialLiveState,
   evaluateTimeQuestQuizItem,
   getRequiredTimerSeconds,
+  parseLiveState,
   questPayloadSchema,
   sanitizeQuestForParticipant,
   timeQuestItemSubmissionSchema,
   type QuestPayload,
+  type TimeQuestLiveState,
 } from '../lib/timeQuest.ts';
 import {
   createAuthenticateHook,
@@ -38,6 +41,7 @@ const createGoalSchema = z
     difficulty: z.enum(DIFFICULTY_VALUES).default('COMMON'),
     rewardCoins: z.number().int().positive().max(1_000_000),
     isRepeatable: z.boolean().default(false),
+    autoVerify: z.boolean().default(false),
     dueDate: z.string().trim().max(40).nullable().optional(),
     quizPayload: quizPayloadSchema.optional(),
     questPayload: questPayloadSchema.optional(),
@@ -66,6 +70,7 @@ const updateGoalSchema = z.object({
   difficulty: z.enum(DIFFICULTY_VALUES).optional(),
   rewardCoins: z.number().int().positive().max(1_000_000).optional(),
   isRepeatable: z.boolean().optional(),
+  autoVerify: z.boolean().optional(),
   dueDate: z.string().trim().max(40).nullable().optional(),
   status: z.enum(['ACTIVE', 'ARCHIVED']).optional(),
   quizPayload: quizPayloadSchema.optional(),
@@ -99,6 +104,7 @@ interface GoalRow {
   difficulty: (typeof DIFFICULTY_VALUES)[number];
   reward_coins: number;
   is_repeatable: number;
+  auto_verify: number;
   due_date: string | null;
   status: 'ACTIVE' | 'ARCHIVED';
   quiz_payload: string | null;
@@ -121,6 +127,70 @@ const abortTimeQuestSchema = z.object({
   outcome: z.enum(['STOPPED', 'FAILED']).default('STOPPED'),
   failReason: z.string().trim().max(300).optional(),
 });
+
+const liveProgressSchema = z.object({
+  currentItemId: z.string().min(1).nullable().optional(),
+  currentPhaseIndex: z.number().int().min(0).max(50).optional(),
+  completedItemIds: z.array(z.string().min(1)).optional(),
+  activeTimerItemId: z.string().min(1).nullable().optional(),
+  activeTimerEndsAt: z.string().trim().max(40).nullable().optional(),
+  requestLiveCheckItemId: z.string().min(1).optional(),
+});
+
+const liveDecisionSchema = z.object({
+  itemId: z.string().min(1),
+  decision: z.enum(['APPROVED', 'REJECTED']),
+  note: z.string().trim().max(500).optional(),
+});
+
+function canSuperviseGoal(ctx: WorkspaceContext, goal: Pick<GoalRow, 'created_by_member_id'>): boolean {
+  if (ctx.isSuperAdmin) return true;
+  if (ctx.workspace.type === 'COUPLE') {
+    return goal.created_by_member_id === ctx.member?.id;
+  }
+  return isInstitutionStaff(ctx.member);
+}
+
+function getLiveAudienceUserIds(db: Db, workspaceId: string, workspaceType: string, extraUserId?: string): string[] {
+  const roleFilter = workspaceType === 'COUPLE' ? '' : ` AND role IN ('INSTITUTION_ADMIN', 'TEACHER')`;
+  const rows = db
+    .prepare(`SELECT user_id FROM workspace_members WHERE workspace_id = ? AND status = 'ACTIVE'${roleFilter}`)
+    .all(workspaceId) as Array<{ user_id: string }>;
+  const ids = rows.map((r) => r.user_id);
+  if (extraUserId) ids.push(extraUserId);
+  return ids;
+}
+
+function emitLiveSessionUpdate(
+  db: Db,
+  eventBus: EventBus | undefined,
+  input: {
+    workspaceId: string;
+    workspaceType: string;
+    participantUserId: string;
+    sessionId: string;
+    goalId: string;
+    status: string;
+    title: string;
+    body: string;
+    payload?: Record<string, unknown>;
+  },
+): void {
+  if (!eventBus) return;
+  const audience = getLiveAudienceUserIds(db, input.workspaceId, input.workspaceType, input.participantUserId);
+  eventBus.emitLive(audience, {
+    workspaceId: input.workspaceId,
+    type: 'TIME_QUEST_LIVE_UPDATE',
+    title: input.title,
+    body: input.body,
+    payload: {
+      sessionId: input.sessionId,
+      goalId: input.goalId,
+      status: input.status,
+      ...(input.payload ?? {}),
+    },
+  });
+}
 
 function assertCanParticipateInGoal(db: Db, ctx: WorkspaceContext, goal: GoalRow): void {
   const member = ctx.member!;
@@ -215,6 +285,7 @@ function serializeGoal(g: GoalWithMetaRow, ctx: WorkspaceContext) {
     difficulty: g.difficulty ?? 'COMMON',
     rewardCoins: g.reward_coins,
     isRepeatable: g.is_repeatable === 1,
+    autoVerify: g.auto_verify === 1,
     dueDate: g.due_date,
     status: g.status,
     quizPayload: parsedQuiz ? (canSeeAnswers ? parsedQuiz : sanitizeQuizForParticipant(parsedQuiz)) : null,
@@ -264,8 +335,8 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
       db.prepare(
         `INSERT INTO goals (
           id, workspace_id, group_id, created_by_member_id, title, description,
-          type, difficulty, reward_coins, is_repeatable, due_date, status, quiz_payload, quest_payload
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`,
+          type, difficulty, reward_coins, is_repeatable, auto_verify, due_date, status, quiz_payload, quest_payload
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`,
       ).run(
         goalId,
         wid,
@@ -277,6 +348,7 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
         body.difficulty,
         body.rewardCoins,
         body.isRepeatable ? 1 : 0,
+        body.autoVerify ? 1 : 0,
         body.dueDate ?? null,
         body.quizPayload ? JSON.stringify(body.quizPayload) : null,
         body.questPayload ? JSON.stringify(body.questPayload) : null,
@@ -306,6 +378,7 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
           difficulty: body.difficulty,
           rewardCoins: body.rewardCoins,
           isRepeatable: body.isRepeatable,
+          autoVerify: body.autoVerify,
           dueDate: body.dueDate ?? null,
           status: 'ACTIVE',
           quizPayload: body.quizPayload ?? null,
@@ -443,6 +516,7 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
       const nextDifficulty = body.difficulty ?? goal.difficulty ?? 'COMMON';
       const nextRewardCoins = body.rewardCoins ?? goal.reward_coins;
       const nextIsRepeatable = body.isRepeatable === undefined ? goal.is_repeatable : body.isRepeatable ? 1 : 0;
+      const nextAutoVerify = body.autoVerify === undefined ? goal.auto_verify : body.autoVerify ? 1 : 0;
       const nextDueDate = body.dueDate === undefined ? goal.due_date : body.dueDate;
       const nextStatus = body.status ?? goal.status;
       const nextQuizPayload =
@@ -453,7 +527,7 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
       db.prepare(
         `UPDATE goals
          SET group_id = ?, title = ?, description = ?, difficulty = ?, reward_coins = ?,
-             is_repeatable = ?, due_date = ?, status = ?, quiz_payload = ?, quest_payload = ?
+             is_repeatable = ?, auto_verify = ?, due_date = ?, status = ?, quiz_payload = ?, quest_payload = ?
          WHERE id = ?`,
       ).run(
         nextGroupId,
@@ -462,6 +536,7 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
         nextDifficulty,
         nextRewardCoins,
         nextIsRepeatable,
+        nextAutoVerify,
         nextDueDate,
         nextStatus,
         nextQuizPayload,
@@ -543,6 +618,9 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
       const body = submitGoalSchema.parse(request.body);
       let suggestedScore: number | null = null;
       let answersJson: string | null = null;
+      let quizPassed: boolean | null = null;
+      let quizPercent: number | null = null;
+      let minPassPercent: number | null = null;
 
       if (goal.type === 'QUIZ') {
         if (!goal.quiz_payload || !body.answersPayload) {
@@ -552,34 +630,100 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
         const evalResult = evaluateQuizAnswers(quiz, body.answersPayload);
         suggestedScore = evalResult.suggestedScore;
         answersJson = JSON.stringify(body.answersPayload);
+        quizPercent =
+          evalResult.maxScore > 0 ? Math.round((evalResult.suggestedScore / evalResult.maxScore) * 100) : 100;
+        if (quiz.minPassPercent !== undefined) {
+          minPassPercent = quiz.minPassPercent;
+          quizPassed = quizPercent >= quiz.minPassPercent;
+        } else if (quiz.passingScore !== undefined) {
+          quizPassed = evalResult.suggestedScore >= quiz.passingScore;
+        } else {
+          minPassPercent = 70;
+          quizPassed = quizPercent >= 70;
+        }
       } else if (!body.evidenceText) {
         throw new AppError(400, 'EVIDENCE_REQUIRED', 'evidenceText is required for task/challenge submissions');
       }
 
       const submissionId = newId();
-      db.prepare(
-        `INSERT INTO goal_submissions (
-          id, goal_id, workspace_id, member_id, status, evidence_text, answers_payload, suggested_score
-        ) VALUES (?, ?, ?, ?, 'PENDING_REVIEW', ?, ?, ?)`,
-      ).run(
-        submissionId,
-        goalId,
-        wid,
-        member.id,
-        body.evidenceText ?? null,
-        answersJson,
-        suggestedScore,
-      );
+      const isAutoVerify = goal.auto_verify === 1;
+      const autoStatus: 'PENDING_REVIEW' | 'APPROVED' | 'REJECTED' = !isAutoVerify
+        ? 'PENDING_REVIEW'
+        : goal.type === 'QUIZ' && quizPassed === false
+          ? 'REJECTED'
+          : 'APPROVED';
 
-      notifySubmissionCreated(db, eventBus, ctx, goal, submissionId);
+      const txResult = withTransaction(db, () => {
+        const coinsAwarded = autoStatus === 'APPROVED' ? goal.reward_coins : 0;
+        const reviewNote = !isAutoVerify
+          ? null
+          : autoStatus === 'APPROVED'
+            ? 'Corroboración automática aprobada'
+            : `Corroboración automática: obtuviste ${quizPercent ?? 0}%${minPassPercent !== null ? ` (mínimo ${minPassPercent}%)` : ''}`;
+
+        db.prepare(
+          `INSERT INTO goal_submissions (
+            id, goal_id, workspace_id, member_id, status, evidence_text, answers_payload,
+            suggested_score, final_score, coins_awarded, review_note, reviewed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          submissionId,
+          goalId,
+          wid,
+          member.id,
+          autoStatus,
+          body.evidenceText ?? null,
+          answersJson,
+          suggestedScore,
+          isAutoVerify ? suggestedScore : null,
+          coinsAwarded,
+          reviewNote,
+          isAutoVerify ? new Date().toISOString() : null,
+        );
+
+        let balanceAfter: number | null = null;
+        if (autoStatus === 'APPROVED') {
+          const delta = applyCoinDelta(db, {
+            workspaceId: wid,
+            memberId: member.id,
+            amount: coinsAwarded,
+            type: 'GOAL_REWARD',
+            referenceType: 'GOAL_SUBMISSION',
+            referenceId: submissionId,
+            description: `Corroboración automática: ${goal.title}`,
+            createdByMemberId: member.id,
+          });
+          balanceAfter = delta.balanceAfter;
+        }
+
+        return { coinsAwarded, balanceAfter, reviewNote };
+      });
+
+      if (autoStatus === 'PENDING_REVIEW') {
+        notifySubmissionCreated(db, eventBus, ctx, goal, submissionId);
+      } else if (autoStatus === 'APPROVED' && eventBus) {
+        eventBus.notifyUser(db, {
+          userId: ctx.user.id,
+          workspaceId: wid,
+          type: 'COINS_RECEIVED',
+          title: '¡Recibiste GoldyCoins!',
+          body: `Ganaste +${txResult.coinsAwarded} GoldyCoins automáticamente por "${goal.title}".`,
+          payload: { amount: txResult.coinsAwarded, balanceAfter: txResult.balanceAfter },
+        });
+      }
 
       return reply.status(201).send({
         data: {
           id: submissionId,
           goalId,
           memberId: member.id,
-          status: 'PENDING_REVIEW',
+          status: autoStatus,
           suggestedScore,
+          coinsAwarded: txResult.coinsAwarded,
+          balanceAfter: txResult.balanceAfter,
+          quizPercent,
+          minPassPercent,
+          reviewNote: txResult.reviewNote,
         },
       });
     },
@@ -610,6 +754,7 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
       const requiredTimerSeconds = getRequiredTimerSeconds(questPayload);
       const sessionId = newId();
       const startedAt = new Date().toISOString();
+      const initialLiveState = createInitialLiveState(questPayload, startedAt);
 
       withTransaction(db, () => {
         db.prepare(
@@ -619,9 +764,20 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
         ).run(goalId, member.id);
 
         db.prepare(
-          `INSERT INTO time_quest_sessions (id, goal_id, workspace_id, member_id, status, started_at)
-           VALUES (?, ?, ?, ?, 'RUNNING', ?)`,
-        ).run(sessionId, goalId, wid, member.id, startedAt);
+          `INSERT INTO time_quest_sessions (id, goal_id, workspace_id, member_id, status, started_at, live_state)
+           VALUES (?, ?, ?, ?, 'RUNNING', ?, ?)`,
+        ).run(sessionId, goalId, wid, member.id, startedAt, JSON.stringify(initialLiveState));
+      });
+
+      emitLiveSessionUpdate(db, eventBus, {
+        workspaceId: wid,
+        workspaceType: ctx.workspace.type,
+        participantUserId: ctx.user.id,
+        sessionId,
+        goalId,
+        status: 'RUNNING',
+        title: 'Time Quest en vivo iniciado',
+        body: `${ctx.user.name} inició "${goal.title}".`,
       });
 
       return reply.status(201).send({
@@ -630,9 +786,371 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
           goalId,
           startedAt,
           requiredTimerSeconds,
+          liveState: initialLiveState,
           questPayload: sanitizeQuestForParticipant(questPayload),
         },
       });
+    },
+  );
+
+  app.get(
+    '/api/v1/workspaces/:wid/time-quest/live',
+    { preHandler: authenticate, schema: { tags: ['Goals'] } },
+    async (request) => {
+      const { wid } = request.params as { wid: string };
+      const ctx = loadWorkspaceContext(db, request, wid, { allowSuperAdmin: true });
+
+      const conditions = ['s.workspace_id = ?'];
+      const params: string[] = [wid];
+      if (ctx.workspace.type === 'INSTITUTION' && ctx.member?.role === 'STUDENT') {
+        conditions.push('s.member_id = ?');
+        params.push(ctx.member.id);
+      }
+
+      const rows = db
+        .prepare(
+          `SELECT s.id AS session_id, s.goal_id, s.member_id AS participant_member_id,
+                  s.status, s.started_at, s.ended_at, s.elapsed_seconds, s.fail_reason, s.live_state,
+                  g.title AS goal_title, g.difficulty AS goal_difficulty, g.reward_coins,
+                  g.created_by_member_id, g.quest_payload,
+                  u.name AS participant_name, u.avatar_url AS participant_avatar_url
+           FROM time_quest_sessions s
+           JOIN goals g ON g.id = s.goal_id
+           JOIN workspace_members wm ON wm.id = s.member_id
+           JOIN users u ON u.id = wm.user_id
+           WHERE ${conditions.join(' AND ')}
+           ORDER BY CASE WHEN s.status = 'RUNNING' THEN 0 ELSE 1 END, s.started_at DESC
+           LIMIT 20`,
+        )
+        .all(...params) as Array<{
+        session_id: string;
+        goal_id: string;
+        participant_member_id: string;
+        status: 'RUNNING' | 'COMPLETED' | 'FAILED' | 'STOPPED';
+        started_at: string;
+        ended_at: string | null;
+        elapsed_seconds: number;
+        fail_reason: string | null;
+        live_state: string | null;
+        goal_title: string;
+        goal_difficulty: (typeof DIFFICULTY_VALUES)[number];
+        reward_coins: number;
+        created_by_member_id: string;
+        quest_payload: string | null;
+        participant_name: string;
+        participant_avatar_url: string | null;
+      }>;
+
+      return {
+        data: rows.map((r) => {
+          const parsedQuest = r.quest_payload ? (JSON.parse(r.quest_payload) as QuestPayload) : null;
+          const canEvaluate = canSuperviseGoal(ctx, { created_by_member_id: r.created_by_member_id });
+          const questPayload = parsedQuest
+            ? canEvaluate
+              ? parsedQuest
+              : sanitizeQuestForParticipant(parsedQuest)
+            : null;
+          return {
+            sessionId: r.session_id,
+            goalId: r.goal_id,
+            goalTitle: r.goal_title,
+            goalDifficulty: r.goal_difficulty,
+            rewardCoins: r.reward_coins,
+            createdByMemberId: r.created_by_member_id,
+            participantMemberId: r.participant_member_id,
+            participantName: r.participant_name,
+            participantAvatarUrl: r.participant_avatar_url,
+            status: r.status,
+            startedAt: r.started_at,
+            endedAt: r.ended_at,
+            elapsedSeconds: r.elapsed_seconds,
+            failReason: r.fail_reason,
+            canEvaluateLive: canEvaluate,
+            questPayload,
+            liveState: parseLiveState(r.live_state, parsedQuest ?? undefined),
+          };
+        }),
+      };
+    },
+  );
+
+  app.post(
+    '/api/v1/workspaces/:wid/goals/:goalId/time-quest/:sessionId/progress',
+    { preHandler: authenticate, schema: { tags: ['Goals'] } },
+    async (request) => {
+      const { wid, goalId, sessionId } = request.params as { wid: string; goalId: string; sessionId: string };
+      const ctx = loadWorkspaceContext(db, request, wid);
+      const member = ctx.member!;
+      const body = liveProgressSchema.parse(request.body ?? {});
+
+      const goal = db
+        .prepare('SELECT * FROM goals WHERE id = ? AND workspace_id = ? AND type = ?')
+        .get(goalId, wid, 'TIME_QUEST') as GoalRow | undefined;
+
+      if (!goal || !goal.quest_payload) {
+        throw new AppError(404, 'GOAL_NOT_FOUND', 'Time Quest goal not found');
+      }
+
+      const questPayload = JSON.parse(goal.quest_payload) as QuestPayload;
+      const liveTestIds = new Set(questPayload.items.filter((i) => i.kind === 'LIVE_TEST').map((i) => i.id));
+      const now = new Date().toISOString();
+
+      let requestedPhaseTitle: string | null = null;
+      const nextState = withTransaction(db, () => {
+        const session = db
+          .prepare(
+            `SELECT id, status, live_state FROM time_quest_sessions
+             WHERE id = ? AND goal_id = ? AND workspace_id = ? AND member_id = ?`,
+          )
+          .get(sessionId, goalId, wid, member.id) as
+          | { id: string; status: string; live_state: string | null }
+          | undefined;
+
+        if (!session) {
+          throw new AppError(404, 'SESSION_NOT_FOUND', 'Time Quest session not found');
+        }
+        if (session.status !== 'RUNNING') {
+          throw new AppError(409, 'SESSION_NOT_RUNNING', `Session already ended with status ${session.status}`);
+        }
+
+        const current = parseLiveState(session.live_state, questPayload);
+        const approvedLiveIds = new Set(
+          Object.entries(current.liveCheckStatus)
+            .filter(([, entry]) => entry.status === 'APPROVED')
+            .map(([id]) => id),
+        );
+
+        let completed = current.completedItemIds;
+        if (body.completedItemIds !== undefined) {
+          const validItemIds = new Set(questPayload.items.map((i) => i.id));
+          const merged = new Set<string>(approvedLiveIds);
+          for (const id of body.completedItemIds) {
+            if (validItemIds.has(id) && (!liveTestIds.has(id) || approvedLiveIds.has(id))) {
+              merged.add(id);
+            }
+          }
+          completed = Array.from(merged);
+        }
+
+        const liveCheckStatus = { ...current.liveCheckStatus };
+        if (body.requestLiveCheckItemId) {
+          const reqItem = questPayload.items.find(
+            (i) => i.id === body.requestLiveCheckItemId && i.kind === 'LIVE_TEST',
+          );
+          if (!reqItem) {
+            throw new AppError(404, 'LIVE_TEST_ITEM_NOT_FOUND', 'LIVE_TEST phase not found in this quest');
+          }
+          const prevStatus = liveCheckStatus[reqItem.id]?.status;
+          if (prevStatus !== 'APPROVED') {
+            if (prevStatus !== 'WAITING') {
+              requestedPhaseTitle = reqItem.title;
+            }
+            liveCheckStatus[reqItem.id] = {
+              status: 'WAITING',
+              note: null,
+              reviewedByName: null,
+              updatedAt: now,
+            };
+          }
+        }
+
+        const updated: TimeQuestLiveState = {
+          currentItemId: body.currentItemId !== undefined ? body.currentItemId : current.currentItemId,
+          currentPhaseIndex:
+            body.currentPhaseIndex !== undefined ? body.currentPhaseIndex : current.currentPhaseIndex,
+          completedItemIds: completed,
+          activeTimerItemId:
+            body.activeTimerItemId !== undefined ? body.activeTimerItemId : current.activeTimerItemId,
+          activeTimerEndsAt:
+            body.activeTimerEndsAt !== undefined ? body.activeTimerEndsAt : current.activeTimerEndsAt,
+          liveCheckStatus,
+          updatedAt: now,
+        };
+
+        db.prepare('UPDATE time_quest_sessions SET live_state = ? WHERE id = ?').run(
+          JSON.stringify(updated),
+          sessionId,
+        );
+
+        return updated;
+      });
+
+      if (requestedPhaseTitle && eventBus) {
+        if (ctx.workspace.type === 'COUPLE') {
+          const creator = db
+            .prepare('SELECT user_id FROM workspace_members WHERE id = ?')
+            .get(goal.created_by_member_id) as { user_id: string } | undefined;
+          if (creator) {
+            eventBus.notifyUser(db, {
+              userId: creator.user_id,
+              workspaceId: wid,
+              type: 'TIME_QUEST_LIVE_UPDATE',
+              title: 'Prueba en vivo lista',
+              body: `${ctx.user.name} está esperando tu evaluación en "${requestedPhaseTitle}" (${goal.title}).`,
+              payload: { sessionId, goalId, itemId: body.requestLiveCheckItemId, liveCheckRequested: true },
+            });
+          }
+        } else {
+          eventBus.notifyWorkspaceMembers(db, {
+            workspaceId: wid,
+            roles: ['INSTITUTION_ADMIN', 'TEACHER'],
+            type: 'TIME_QUEST_LIVE_UPDATE',
+            title: 'Prueba en vivo lista',
+            body: `${ctx.user.name} espera evaluación en "${requestedPhaseTitle}" (${goal.title}).`,
+            payload: { sessionId, goalId, itemId: body.requestLiveCheckItemId, liveCheckRequested: true },
+          });
+        }
+      }
+
+      emitLiveSessionUpdate(db, eventBus, {
+        workspaceId: wid,
+        workspaceType: ctx.workspace.type,
+        participantUserId: ctx.user.id,
+        sessionId,
+        goalId,
+        status: 'RUNNING',
+        title: 'Progreso en vivo',
+        body: `${ctx.user.name} actualizó su avance en "${goal.title}".`,
+        payload: { liveState: nextState },
+      });
+
+      return { data: { sessionId, liveState: nextState } };
+    },
+  );
+
+  app.post(
+    '/api/v1/workspaces/:wid/goals/:goalId/time-quest/:sessionId/live-decision',
+    { preHandler: authenticate, schema: { tags: ['Goals'] } },
+    async (request) => {
+      const { wid, goalId, sessionId } = request.params as { wid: string; goalId: string; sessionId: string };
+      const ctx = loadWorkspaceContext(db, request, wid, { allowSuperAdmin: true });
+      const body = liveDecisionSchema.parse(request.body);
+
+      const goal = db
+        .prepare('SELECT * FROM goals WHERE id = ? AND workspace_id = ? AND type = ?')
+        .get(goalId, wid, 'TIME_QUEST') as GoalRow | undefined;
+
+      if (!goal || !goal.quest_payload) {
+        throw new AppError(404, 'GOAL_NOT_FOUND', 'Time Quest goal not found');
+      }
+      if (!canSuperviseGoal(ctx, goal)) {
+        throw new AppError(403, 'FORBIDDEN', 'Only the goal creator or institution staff can evaluate live tests');
+      }
+
+      const questPayload = JSON.parse(goal.quest_payload) as QuestPayload;
+      const targetIdx = questPayload.items.findIndex((i) => i.id === body.itemId && i.kind === 'LIVE_TEST');
+      if (targetIdx === -1) {
+        throw new AppError(404, 'LIVE_TEST_ITEM_NOT_FOUND', 'LIVE_TEST phase not found in this quest');
+      }
+      const targetItem = questPayload.items[targetIdx];
+      const now = new Date().toISOString();
+
+      const updated = withTransaction(db, () => {
+        const row = db
+          .prepare(
+            `SELECT s.id, s.status, s.live_state, wm.user_id AS participant_user_id
+             FROM time_quest_sessions s
+             JOIN workspace_members wm ON wm.id = s.member_id
+             WHERE s.id = ? AND s.goal_id = ? AND s.workspace_id = ?`,
+          )
+          .get(sessionId, goalId, wid) as
+          | { id: string; status: string; live_state: string | null; participant_user_id: string }
+          | undefined;
+
+        if (!row) {
+          throw new AppError(404, 'SESSION_NOT_FOUND', 'Time Quest session not found');
+        }
+        if (row.status !== 'RUNNING') {
+          throw new AppError(409, 'SESSION_NOT_RUNNING', `Session already ended with status ${row.status}`);
+        }
+
+        const current = parseLiveState(row.live_state, questPayload);
+        const completedSet = new Set(current.completedItemIds);
+        if (body.decision === 'APPROVED') {
+          completedSet.add(body.itemId);
+        } else {
+          completedSet.delete(body.itemId);
+        }
+
+        const completedItemIds = Array.from(completedSet);
+        let nextIdx = current.currentPhaseIndex;
+        let nextItemId = current.currentItemId;
+        if (body.decision === 'APPROVED') {
+          const upcomingIdx = questPayload.items.findIndex((it) => !completedSet.has(it.id));
+          if (upcomingIdx >= 0) {
+            nextIdx = upcomingIdx;
+            nextItemId = questPayload.items[upcomingIdx].id;
+          } else {
+            nextIdx = questPayload.items.length - 1;
+            nextItemId = questPayload.items[nextIdx]?.id ?? null;
+          }
+        }
+
+        const nextLiveState: TimeQuestLiveState = {
+          ...current,
+          currentPhaseIndex: nextIdx,
+          currentItemId: nextItemId,
+          completedItemIds,
+          liveCheckStatus: {
+            ...current.liveCheckStatus,
+            [body.itemId]: {
+              status: body.decision,
+              note: body.note ?? null,
+              reviewedByName: ctx.user.name,
+              updatedAt: now,
+            },
+          },
+          updatedAt: now,
+        };
+
+        db.prepare('UPDATE time_quest_sessions SET live_state = ? WHERE id = ?').run(
+          JSON.stringify(nextLiveState),
+          sessionId,
+        );
+
+        return { nextLiveState, participantUserId: row.participant_user_id };
+      });
+
+      if (eventBus) {
+        eventBus.notifyUser(db, {
+          userId: updated.participantUserId,
+          workspaceId: wid,
+          type: 'TIME_QUEST_LIVE_UPDATE',
+          title:
+            body.decision === 'APPROVED'
+              ? `Prueba en vivo aprobada: ${targetItem.title}`
+              : `Prueba en vivo no aprobada: ${targetItem.title}`,
+          body:
+            body.decision === 'APPROVED'
+              ? `${ctx.user.name} aprobó la fase. ¡Ya puedes continuar!`
+              : `${ctx.user.name} no aprobó esta fase aún.${body.note ? ` Nota: ${body.note}` : ''}`,
+          payload: {
+            sessionId,
+            goalId,
+            itemId: body.itemId,
+            liveDecision: body.decision,
+            note: body.note ?? null,
+          },
+        });
+      }
+
+      emitLiveSessionUpdate(db, eventBus, {
+        workspaceId: wid,
+        workspaceType: ctx.workspace.type,
+        participantUserId: updated.participantUserId,
+        sessionId,
+        goalId,
+        status: 'RUNNING',
+        title: 'Evaluación en vivo actualizada',
+        body: `${ctx.user.name} marcó "${targetItem.title}" como ${body.decision}.`,
+        payload: {
+          itemId: body.itemId,
+          liveDecision: body.decision,
+          liveState: updated.nextLiveState,
+        },
+      });
+
+      return { data: { sessionId, liveState: updated.nextLiveState } };
     },
   );
 
@@ -753,7 +1271,7 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
              WHERE id = ? AND goal_id = ? AND workspace_id = ? AND member_id = ?`,
           )
           .get(sessionId, goalId, wid, member.id) as
-          | { id: string; status: string; started_at: string }
+          | { id: string; status: string; started_at: string; live_state: string | null }
           | undefined;
 
         if (!session) {
@@ -761,6 +1279,17 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
         }
         if (session.status !== 'RUNNING') {
           throw new AppError(409, 'SESSION_NOT_RUNNING', `Session already ended with status ${session.status}`);
+        }
+
+        const currentLive = parseLiveState(session.live_state, questPayload);
+        for (const item of questPayload.items) {
+          if (item.kind === 'LIVE_TEST' && currentLive.liveCheckStatus[item.id]?.status !== 'APPROVED') {
+            throw new AppError(
+              409,
+              'LIVE_CHECK_NOT_APPROVED',
+              `Live test "${item.title}" must be approved by the creator before finishing`,
+            );
+          }
         }
 
         const elapsedSeconds = Math.max(
@@ -776,14 +1305,22 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
         }
 
         const endedAt = new Date().toISOString();
+        const finishedLiveState: TimeQuestLiveState = {
+          ...currentLive,
+          completedItemIds: body.completedItemIds,
+          activeTimerItemId: null,
+          activeTimerEndsAt: null,
+          updatedAt: endedAt,
+        };
         db.prepare(
           `UPDATE time_quest_sessions
-           SET status = 'COMPLETED', ended_at = ?, elapsed_seconds = ?, items_state = ?
+           SET status = 'COMPLETED', ended_at = ?, elapsed_seconds = ?, items_state = ?, live_state = ?
            WHERE id = ?`,
         ).run(
           endedAt,
           elapsedSeconds,
           JSON.stringify({ completedItemIds: body.completedItemIds, itemSubmissions: body.itemSubmissions }),
+          JSON.stringify(finishedLiveState),
           sessionId,
         );
 
@@ -796,32 +1333,81 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
           .filter(Boolean)
           .join(' ');
 
+        const isAutoVerify = goal.auto_verify === 1;
+        const nextStatus: 'APPROVED' | 'PENDING_REVIEW' = isAutoVerify ? 'APPROVED' : 'PENDING_REVIEW';
+        const coinsAwarded = isAutoVerify ? goal.reward_coins : 0;
+
         const submissionId = newId();
         db.prepare(
           `INSERT INTO goal_submissions (
-            id, goal_id, workspace_id, member_id, status, evidence_text, answers_payload, suggested_score
-          ) VALUES (?, ?, ?, ?, 'PENDING_REVIEW', ?, ?, ?)`,
+            id, goal_id, workspace_id, member_id, status, evidence_text, answers_payload,
+            suggested_score, final_score, coins_awarded, review_note, reviewed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(
           submissionId,
           goalId,
           wid,
           member.id,
+          nextStatus,
           summaryLines,
           body.itemSubmissions.length > 0 ? JSON.stringify(body.itemSubmissions) : null,
           hasQuizPhase ? totalQuizSuggested : null,
+          isAutoVerify && hasQuizPhase ? totalQuizSuggested : null,
+          coinsAwarded,
+          isAutoVerify ? 'Corroboración automática aprobada' : null,
+          isAutoVerify ? endedAt : null,
         );
 
-        return { submissionId, elapsedSeconds };
+        let balanceAfter: number | null = null;
+        if (isAutoVerify) {
+          const delta = applyCoinDelta(db, {
+            workspaceId: wid,
+            memberId: member.id,
+            amount: coinsAwarded,
+            type: 'GOAL_REWARD',
+            referenceType: 'GOAL_SUBMISSION',
+            referenceId: submissionId,
+            description: `Corroboración automática Time Quest: ${goal.title}`,
+            createdByMemberId: member.id,
+          });
+          balanceAfter = delta.balanceAfter;
+        }
+
+        return { submissionId, elapsedSeconds, status: nextStatus, coinsAwarded, balanceAfter };
       });
 
-      notifySubmissionCreated(db, eventBus, ctx, goal, result.submissionId);
+      if (result.status === 'PENDING_REVIEW') {
+        notifySubmissionCreated(db, eventBus, ctx, goal, result.submissionId);
+      } else if (eventBus) {
+        eventBus.notifyUser(db, {
+          userId: ctx.user.id,
+          workspaceId: wid,
+          type: 'COINS_RECEIVED',
+          title: '¡Recibiste GoldyCoins!',
+          body: `Ganaste +${result.coinsAwarded} GoldyCoins automáticamente por "${goal.title}".`,
+          payload: { amount: result.coinsAwarded, balanceAfter: result.balanceAfter },
+        });
+      }
+
+      emitLiveSessionUpdate(db, eventBus, {
+        workspaceId: wid,
+        workspaceType: ctx.workspace.type,
+        participantUserId: ctx.user.id,
+        sessionId,
+        goalId,
+        status: 'COMPLETED',
+        title: 'Time Quest completado',
+        body: `${ctx.user.name} completó "${goal.title}".`,
+      });
 
       return reply.status(201).send({
         data: {
           sessionId,
           submissionId: result.submissionId,
-          status: 'PENDING_REVIEW',
+          status: result.status,
           elapsedSeconds: result.elapsedSeconds,
+          coinsAwarded: result.coinsAwarded,
+          balanceAfter: result.balanceAfter,
         },
       });
     },
@@ -838,11 +1424,11 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
 
       const session = db
         .prepare(
-          `SELECT id, status, started_at FROM time_quest_sessions
+          `SELECT id, status, started_at, live_state FROM time_quest_sessions
            WHERE id = ? AND goal_id = ? AND workspace_id = ? AND member_id = ?`,
         )
         .get(sessionId, goalId, wid, member.id) as
-        | { id: string; status: string; started_at: string }
+        | { id: string; status: string; started_at: string; live_state: string | null }
         | undefined;
 
       if (!session) {
@@ -856,11 +1442,29 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
         0,
         Math.floor((Date.now() - new Date(session.started_at).getTime()) / 1000),
       );
+      const endedAt = new Date().toISOString();
+      const updatedLive = {
+        ...parseLiveState(session.live_state),
+        activeTimerItemId: null,
+        activeTimerEndsAt: null,
+        updatedAt: endedAt,
+      };
       db.prepare(
         `UPDATE time_quest_sessions
-         SET status = ?, ended_at = ?, elapsed_seconds = ?, fail_reason = ?
+         SET status = ?, ended_at = ?, elapsed_seconds = ?, fail_reason = ?, live_state = ?
          WHERE id = ?`,
-      ).run(body.outcome, new Date().toISOString(), elapsedSeconds, body.failReason ?? null, sessionId);
+      ).run(body.outcome, endedAt, elapsedSeconds, body.failReason ?? null, JSON.stringify(updatedLive), sessionId);
+
+      emitLiveSessionUpdate(db, eventBus, {
+        workspaceId: wid,
+        workspaceType: ctx.workspace.type,
+        participantUserId: ctx.user.id,
+        sessionId,
+        goalId,
+        status: body.outcome,
+        title: body.outcome === 'FAILED' ? 'Time Quest fallido' : 'Time Quest detenido',
+        body: body.failReason || `${ctx.user.name} finalizó la sesión.`,
+      });
 
       return {
         data: {

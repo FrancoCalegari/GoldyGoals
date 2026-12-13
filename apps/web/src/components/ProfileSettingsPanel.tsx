@@ -1,6 +1,7 @@
 import { useState, type ChangeEvent, type FormEvent } from 'react';
 import { ApiError, apiRequest, uploadImage } from '../api';
 import { playSound, setGlobalSoundEnabled } from '../lib/sound';
+import { showToast } from '../lib/toast';
 import type { AuthUser, WorkspaceDetail } from '../types';
 
 interface ProfileSettingsPanelProps {
@@ -22,20 +23,17 @@ export function ProfileSettingsPanel({ user, workspace, onProfileUpdated }: Prof
   const [newPassword, setNewPassword] = useState('');
 
   const [uploading, setUploading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
 
   async function handleAvatarUpload(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
-    setError(null);
     setUploading(true);
     try {
       const url = await uploadImage(file);
       setAvatarUrl(url);
-      setNotice('Imagen subida. Guarda los cambios para aplicarla en tu perfil.');
+      showToast('info', 'Imagen subida. Guarda los cambios para aplicarla en tu perfil.');
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Error subiendo imagen');
+      showToast('error', err instanceof ApiError ? err.message : 'Error subiendo imagen');
     } finally {
       setUploading(false);
     }
@@ -43,8 +41,6 @@ export function ProfileSettingsPanel({ user, workspace, onProfileUpdated }: Prof
 
   async function handleSaveProfile(e: FormEvent) {
     e.preventDefault();
-    setError(null);
-    setNotice(null);
     try {
       const updated = await apiRequest<AuthUser>('/users/me/profile', {
         method: 'PATCH',
@@ -62,16 +58,14 @@ export function ProfileSettingsPanel({ user, workspace, onProfileUpdated }: Prof
       });
       setGlobalSoundEnabled(Boolean(updated.soundEnabled));
       onProfileUpdated(updated);
-      setNotice('Perfil y preferencias actualizados.');
+      showToast('success', 'Perfil y preferencias actualizados.');
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'No se pudo actualizar el perfil');
+      showToast('error', err instanceof ApiError ? err.message : 'No se pudo actualizar el perfil');
     }
   }
 
   async function handlePasswordChange(e: FormEvent) {
     e.preventDefault();
-    setError(null);
-    setNotice(null);
     try {
       await apiRequest('/users/me/password', {
         method: 'POST',
@@ -79,17 +73,14 @@ export function ProfileSettingsPanel({ user, workspace, onProfileUpdated }: Prof
       });
       setCurrentPassword('');
       setNewPassword('');
-      setNotice('Contraseña actualizada correctamente.');
+      showToast('success', 'Contraseña actualizada correctamente.');
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'No se pudo cambiar la contraseña');
+      showToast('error', err instanceof ApiError ? err.message : 'No se pudo cambiar la contraseña');
     }
   }
 
   return (
     <section>
-      {error ? <div className="alert error">{error}</div> : null}
-      {notice ? <div className="alert success">{notice}</div> : null}
-
       <div className="grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))' }}>
         <div className="card">
           <h2 style={{ marginBottom: '0.85rem' }}>Perfil y Preferencias</h2>

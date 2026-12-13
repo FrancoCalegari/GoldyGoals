@@ -54,6 +54,7 @@ function runMigrations(db: Db): void {
   if (goalTableDef && !goalTableDef.sql.includes('TIME_QUEST')) {
     const hasQuestPayload = hasColumn(db, 'goals', 'quest_payload');
     const hasDifficulty = hasColumn(db, 'goals', 'difficulty');
+    const hasAutoVerify = hasColumn(db, 'goals', 'auto_verify');
     db.exec('PRAGMA foreign_keys = OFF;');
     db.exec('BEGIN IMMEDIATE;');
     try {
@@ -69,6 +70,7 @@ function runMigrations(db: Db): void {
           difficulty TEXT NOT NULL DEFAULT 'COMMON' CHECK (difficulty IN ('COMMON', 'MEDIUM', 'HARD')),
           reward_coins INTEGER NOT NULL CHECK (reward_coins > 0),
           is_repeatable INTEGER NOT NULL DEFAULT 0 CHECK (is_repeatable IN (0, 1)),
+          auto_verify INTEGER NOT NULL DEFAULT 0 CHECK (auto_verify IN (0, 1)),
           due_date TEXT,
           status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'ARCHIVED')),
           quiz_payload TEXT,
@@ -79,11 +81,11 @@ function runMigrations(db: Db): void {
       db.exec(`
         INSERT INTO goals_v2 (
           id, workspace_id, group_id, created_by_member_id, title, description,
-          type, difficulty, reward_coins, is_repeatable, due_date, status, quiz_payload, quest_payload, created_at
+          type, difficulty, reward_coins, is_repeatable, auto_verify, due_date, status, quiz_payload, quest_payload, created_at
         )
         SELECT
           id, workspace_id, group_id, created_by_member_id, title, description,
-          type, ${hasDifficulty ? 'difficulty' : "'COMMON'"}, reward_coins, is_repeatable, due_date, status, quiz_payload,
+          type, ${hasDifficulty ? 'difficulty' : "'COMMON'"}, reward_coins, is_repeatable, ${hasAutoVerify ? 'auto_verify' : '0'}, due_date, status, quiz_payload,
           ${hasQuestPayload ? 'quest_payload' : 'NULL'}, created_at
         FROM goals;
       `);
@@ -106,6 +108,15 @@ function runMigrations(db: Db): void {
         `ALTER TABLE goals ADD COLUMN difficulty TEXT NOT NULL DEFAULT 'COMMON' CHECK (difficulty IN ('COMMON', 'MEDIUM', 'HARD'));`,
       );
     }
+    if (!hasColumn(db, 'goals', 'auto_verify')) {
+      db.exec(
+        `ALTER TABLE goals ADD COLUMN auto_verify INTEGER NOT NULL DEFAULT 0 CHECK (auto_verify IN (0, 1));`,
+      );
+    }
+  }
+
+  if (!hasColumn(db, 'time_quest_sessions', 'live_state')) {
+    db.exec(`ALTER TABLE time_quest_sessions ADD COLUMN live_state TEXT;`);
   }
 }
 

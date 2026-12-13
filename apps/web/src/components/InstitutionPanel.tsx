@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { ApiError, apiRequest } from '../api';
+import { showToast } from '../lib/toast';
 import type { GroupItem, WorkspaceDetail } from '../types';
 
 interface InstitutionPanelProps {
@@ -23,9 +24,6 @@ export function InstitutionPanel({ workspace, onRefresh }: InstitutionPanelProps
   const [enrollGroupId, setEnrollGroupId] = useState(workspace.groups[0]?.id ?? '');
   const [enrollMemberId, setEnrollMemberId] = useState('');
 
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-
   const myRole = workspace.myMembership?.role;
   const isAdmin = myRole === 'INSTITUTION_ADMIN';
   const pendingMembers = workspace.members.filter((m) => m.status === 'PENDING_APPROVAL');
@@ -33,8 +31,6 @@ export function InstitutionPanel({ workspace, onRefresh }: InstitutionPanelProps
 
   async function handleCreateGroup(e: FormEvent) {
     e.preventDefault();
-    setError(null);
-    setNotice(null);
     try {
       await apiRequest(`/workspaces/${workspace.id}/groups`, {
         method: 'POST',
@@ -42,32 +38,28 @@ export function InstitutionPanel({ workspace, onRefresh }: InstitutionPanelProps
       });
       setGroupName('');
       setGroupDesc('');
-      setNotice('Curso/taller creado.');
+      showToast('success', 'Curso/taller creado.');
       await onRefresh();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'No se pudo crear el grupo');
+      showToast('error', err instanceof ApiError ? err.message : 'No se pudo crear el grupo');
     }
   }
 
   async function handleMemberStatus(memberId: string, status: 'ACTIVE' | 'REJECTED') {
-    setError(null);
-    setNotice(null);
     try {
       await apiRequest(`/workspaces/${workspace.id}/members/${memberId}/status`, {
         method: 'PATCH',
         body: { status },
       });
-      setNotice(status === 'ACTIVE' ? 'Ingreso aprobado.' : 'Solicitud rechazada.');
+      showToast(status === 'ACTIVE' ? 'success' : 'info', status === 'ACTIVE' ? 'Ingreso aprobado.' : 'Solicitud rechazada.');
       await onRefresh();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Error actualizando solicitud');
+      showToast('error', err instanceof ApiError ? err.message : 'Error actualizando solicitud');
     }
   }
 
   async function handleProvision(e: FormEvent) {
     e.preventDefault();
-    setError(null);
-    setNotice(null);
     try {
       await apiRequest(`/workspaces/${workspace.id}/members/provision`, {
         method: 'POST',
@@ -86,27 +78,25 @@ export function InstitutionPanel({ workspace, onRefresh }: InstitutionPanelProps
       setProvName('');
       setProvEmail('');
       setProvPassword('');
-      setNotice('Cuenta creada y vinculada directamente.');
+      showToast('success', 'Cuenta creada y vinculada directamente.');
       await onRefresh();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'No se pudo crear la cuenta');
+      showToast('error', err instanceof ApiError ? err.message : 'No se pudo crear la cuenta');
     }
   }
 
   async function handleEnroll(e: FormEvent) {
     e.preventDefault();
     if (!enrollGroupId || !enrollMemberId) return;
-    setError(null);
-    setNotice(null);
     try {
       await apiRequest(`/workspaces/${workspace.id}/groups/${enrollGroupId}/members`, {
         method: 'POST',
         body: { memberId: enrollMemberId },
       });
-      setNotice('Miembro inscrito al grupo.');
+      showToast('success', 'Miembro inscrito al grupo.');
       await onRefresh();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'No se pudo inscribir');
+      showToast('error', err instanceof ApiError ? err.message : 'No se pudo inscribir');
     }
   }
 
@@ -123,9 +113,6 @@ export function InstitutionPanel({ workspace, onRefresh }: InstitutionPanelProps
           <span className="code-box">{workspace.inviteCode}</span>
         </div>
       </div>
-
-      {error ? <div className="alert error">{error}</div> : null}
-      {notice ? <div className="alert success">{notice}</div> : null}
 
       {isAdmin && pendingMembers.length > 0 ? (
         <div className="card" style={{ marginBottom: '1rem', borderColor: '#f59e0b' }}>

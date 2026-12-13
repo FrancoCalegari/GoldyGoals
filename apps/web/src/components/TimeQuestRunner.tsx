@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, apiRequest } from '../api';
 import { playSound } from '../lib/sound';
-import type { GoalItem, QuizAnswer } from '../types';
+import { showToast } from '../lib/toast';
+import type { GoalItem, LiveCheckEntry, LiveTimeQuestSession, QuizAnswer } from '../types';
 import { Modal } from './Modal';
 
 interface TimeQuestRunnerProps {
   workspaceId: string;
   goal: GoalItem | null;
+  liveTick?: number;
   onClose: () => void;
-  onCompleted: () => Promise<void>;
+  onCompleted: (result: { status: string; coinsAwarded: number }) => Promise<void>;
 }
 
 function formatSeconds(total: number): string {
@@ -17,7 +19,13 @@ function formatSeconds(total: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: TimeQuestRunnerProps) {
+export function TimeQuestRunner({
+  workspaceId,
+  goal,
+  liveTick = 0,
+  onClose,
+  onCompleted,
+}: TimeQuestRunnerProps) {
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [status, setStatus] = useState<'IDLE' | 'RUNNING' | 'FAILED' | 'STOPPED' | 'COMPLETED'>('IDLE');
   const [completedIds, setCompletedIds] = useState<string[]>([]);
@@ -29,12 +37,15 @@ export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: Tim
   const [quizResultByItem, setQuizResultByItem] = useState<
     Record<string, { passed: boolean; percent: number; minPassPercent: number }>
   >({});
+  const [liveCheckStatus, setLiveCheckStatus] = useState<Record<string, LiveCheckEntry>>({});
   const [note, setNote] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [failReason, setFailReason] = useState<string | null>(null);
+  const [completionResult, setCompletionResult] = useState<{ status: string; coinsAwarded: number } | null>(null);
 
   const sessionRef = useRef<string | null>(null);
   const statusRef = useRef(status);
+  const autoRequestedLiveRef = useRef<Set<string>>(new Set());
   statusRef.current = status;
   sessionRef.current = sessionId;
 
@@ -42,6 +53,40 @@ export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: Tim
   const sequential = quest?.sequential ?? true;
   const strictFocus = quest?.strictFocus ?? true;
   const graceSeconds = quest?.graceSeconds ?? 0;
+
+  const syncProgress = useCallback(
+    async (patch: {
+      sessionIdOverride?: string;
+      currentItemId?: string | null;
+      currentPhaseIndex?: number;
+      completedItemIds?: string[];
+      activeTimerItemId?: string | null;
+      activeTimerEndsAt?: string | null;
+      requestLiveCheckItemId?: string;
+    }) => {
+      const sid = patch.sessionIdOverride ?? sessionRef.current;
+      if (!goal || !sid || statusRef.current !== 'RUNNING') return;
+      try {
+        const res = await apiRequest<{
+          liveState: { completedItemIds: string[]; liveCheckStatus: Record<string, LiveCheckEntry> };
+        }>(`/workspaces/${workspaceId}/goals/${goal.id}/time-quest/${sid}/progress`, {
+          method: 'POST',
+          body: {
+            currentItemId: patch.currentItemId,
+            currentPhaseIndex: patch.currentPhaseIndex,
+            completedItemIds: patch.completedItemIds,
+            activeTimerItemId: patch.activeTimerItemId,
+            activeTimerEndsAt: patch.activeTimerEndsAt,
+            requestLiveCheckItemId: patch.requestLiveCheckItemId,
+          },
+        });
+        setLiveCheckStatus(res.liveState.liveCheckStatus);
+      } catch {
+        // best-effort live sync
+      }
+    },
+    [goal, workspaceId],
+  );
 
   const abortSession = useCallback(
     async (outcome: 'STOPPED' | 'FAILED', reason?: string) => {
@@ -79,9 +124,12 @@ export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: Tim
     setEvidenceByItem({});
     setQuizAnswersByItem({});
     setQuizResultByItem({});
+    setLiveCheckStatus({});
+    autoRequestedLiveRef.current = new Set();
     setNote('');
     setError(null);
     setFailReason(null);
+    setCompletionResult(null);
   }, [goal?.id]);
 
   // Screen wake lock while running
@@ -111,7 +159,19 @@ export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: Tim
       setSecondsLeft((prev) => {
         if (prev <= 1) {
           window.clearInterval(id);
-          setCompletedIds((ids) => (ids.includes(activeTimerId) ? ids : [...ids, activeTimerId]));
+          setCompletedIds((ids) => {
+            const nextIds = ids.includes(activeTimerId) ? ids : [...ids, activeTimerId];
+            const items = quest?.items ?? [];
+            const nextIdx = items.findIndex((it) => !nextIds.includes(it.id));
+            void syncProgress({
+              completedItemIds: nextIds,
+              activeTimerItemId: null,
+              activeTimerEndsAt: null,
+              currentPhaseIndex: nextIdx >= 0 ? nextIdx : Math.max(0, items.length - 1),
+              currentItemId: (nextIdx >= 0 ? items[nextIdx] : items[items.length - 1])?.id ?? null,
+            });
+            return nextIds;
+          });
           setActiveTimerId(null);
           return 0;
         }
@@ -119,7 +179,81 @@ export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: Tim
       });
     }, 1000);
     return () => window.clearInterval(id);
-  }, [status, activeTimerId]);
+  }, [status, activeTimerId, quest, syncProgress]);
+
+  const refreshLiveSession = useCallback(async () => {
+    const sid = sessionRef.current;
+    if (!sid || statusRef.current !== 'RUNNING') return;
+    try {
+      const list = await apiRequest<LiveTimeQuestSession[]>(
+        `/workspaces/${workspaceId}/time-quest/live`,
+      );
+      const mine = list.find((s) => s.sessionId === sid);
+      if (!mine) return;
+      setLiveCheckStatus((prev) => {
+        for (const [itemId, entry] of Object.entries(mine.liveState.liveCheckStatus)) {
+          const prevStatus = prev[itemId]?.status;
+          if (prevStatus !== entry.status) {
+            if (entry.status === 'APPROVED') {
+              playSound('coin_received');
+              showToast('success', '¡Prueba en vivo aprobada! Ya puedes avanzar a la siguiente fase.');
+            } else if (entry.status === 'REJECTED') {
+              playSound('quest_fail');
+              showToast(
+                'error',
+                entry.note || 'Tu evaluador no aprobó la fase aún. Repasa e intenta de nuevo.',
+              );
+            }
+          }
+        }
+        return mine.liveState.liveCheckStatus;
+      });
+      setCompletedIds((prev) => {
+        const merged = new Set(prev);
+        for (const id of mine.liveState.completedItemIds) {
+          merged.add(id);
+        }
+        return Array.from(merged);
+      });
+    } catch {
+      // ignore transient poll error
+    }
+  }, [workspaceId]);
+
+  // Refresh when SSE signals live update or while waiting on a LIVE_TEST phase
+  useEffect(() => {
+    if (status === 'RUNNING' && sessionId) {
+      void refreshLiveSession();
+    }
+  }, [liveTick, status, sessionId, refreshLiveSession]);
+
+  useEffect(() => {
+    if (status !== 'RUNNING' || !quest) return;
+    const hasPendingLive = quest.items.some((item, idx) => {
+      if (item.kind !== 'LIVE_TEST') return false;
+      const done = completedIds.includes(item.id);
+      const unlocked = !sequential || idx === 0 || completedIds.includes(quest.items[idx - 1].id);
+      return unlocked && !done;
+    });
+    if (!hasPendingLive) return;
+
+    for (const [idx, item] of quest.items.entries()) {
+      if (item.kind !== 'LIVE_TEST') continue;
+      const done = completedIds.includes(item.id);
+      const unlocked = !sequential || idx === 0 || completedIds.includes(quest.items[idx - 1].id);
+      if (unlocked && !done && !autoRequestedLiveRef.current.has(item.id)) {
+        autoRequestedLiveRef.current.add(item.id);
+        void syncProgress({
+          currentItemId: item.id,
+          currentPhaseIndex: idx,
+          requestLiveCheckItemId: item.id,
+        });
+      }
+    }
+
+    const poll = window.setInterval(() => void refreshLiveSession(), 4000);
+    return () => window.clearInterval(poll);
+  }, [status, quest, completedIds, sequential, syncProgress, refreshLiveSession]);
 
   // Strict focus enforcement while timer is running
   useEffect(() => {
@@ -196,6 +330,8 @@ export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: Tim
     setError(null);
     setFailReason(null);
     setQuizResultByItem({});
+    setLiveCheckStatus({});
+    autoRequestedLiveRef.current = new Set();
     try {
       const res = await apiRequest<{ sessionId: string }>(
         `/workspaces/${workspaceId}/goals/${goal.id}/time-quest/start`,
@@ -203,11 +339,28 @@ export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: Tim
       );
       setSessionId(res.sessionId);
       setCompletedIds([]);
+      setCompletionResult(null);
       setStatus('RUNNING');
       playSound('quest_start');
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'No se pudo iniciar Time Quest');
+      const msg = err instanceof ApiError ? err.message : 'No se pudo iniciar Time Quest';
+      setError(msg);
+      showToast('error', msg);
     }
+  }
+
+  function markPhaseCompleted(itemId: string) {
+    setCompletedIds((prev) => {
+      const nextIds = prev.includes(itemId) ? prev : [...prev, itemId];
+      const items = quest?.items ?? [];
+      const nextIdx = items.findIndex((it) => !nextIds.includes(it.id));
+      void syncProgress({
+        completedItemIds: nextIds,
+        currentPhaseIndex: nextIdx >= 0 ? nextIdx : Math.max(0, items.length - 1),
+        currentItemId: (nextIdx >= 0 ? items[nextIdx] : items[items.length - 1])?.id ?? null,
+      });
+      return nextIds;
+    });
   }
 
   async function handleVerifyQuizPhase(itemId: string) {
@@ -222,13 +375,15 @@ export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: Tim
       );
       setQuizResultByItem((prev) => ({ ...prev, [itemId]: res }));
       if (res.passed) {
-        setCompletedIds((prev) => (prev.includes(itemId) ? prev : [...prev, itemId]));
+        markPhaseCompleted(itemId);
         playSound('coin_received');
       } else {
         playSound('quest_fail');
       }
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'No se pudo verificar el cuestionario');
+      const msg = err instanceof ApiError ? err.message : 'No se pudo verificar el cuestionario';
+      setError(msg);
+      showToast('error', msg);
     }
   }
 
@@ -244,19 +399,26 @@ export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: Tim
             : { itemId: it.id, answersPayload: Object.values(quizAnswersByItem[it.id] ?? {}) },
         );
 
-      await apiRequest(`/workspaces/${workspaceId}/goals/${goal.id}/time-quest/${sessionId}/finish`, {
-        method: 'POST',
-        body: {
-          completedItemIds: completedIds,
-          itemSubmissions,
-          note: note.trim() || undefined,
+      const res = await apiRequest<{ status: string; coinsAwarded?: number }>(
+        `/workspaces/${workspaceId}/goals/${goal.id}/time-quest/${sessionId}/finish`,
+        {
+          method: 'POST',
+          body: {
+            completedItemIds: completedIds,
+            itemSubmissions,
+            note: note.trim() || undefined,
+          },
         },
-      });
+      );
+      const result = { status: res.status, coinsAwarded: res.coinsAwarded ?? 0 };
+      setCompletionResult(result);
       setStatus('COMPLETED');
       playSound('quest_finish');
-      await onCompleted();
+      await onCompleted(result);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'No se pudo finalizar el Time Quest');
+      const msg = err instanceof ApiError ? err.message : 'No se pudo finalizar el Time Quest';
+      setError(msg);
+      showToast('error', msg);
     }
   }
 
@@ -320,7 +482,9 @@ export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: Tim
                             ? `Cuestionario (mín ${item.minPassPercent ?? 70}%)`
                             : item.kind === 'EVIDENCE'
                               ? 'Evidencia'
-                              : 'Checklist'}
+                              : item.kind === 'LIVE_TEST'
+                                ? 'Prueba en vivo (evaluador)'
+                                : 'Checklist'}
                       </span>
                     </li>
                   ))}
@@ -371,7 +535,9 @@ export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: Tim
                               ? `Quiz · mín ${item.minPassPercent ?? 70}%`
                               : item.kind === 'EVIDENCE'
                                 ? 'Evidencia'
-                                : 'Tarea'}
+                                : item.kind === 'LIVE_TEST'
+                                  ? 'Prueba en vivo'
+                                  : 'Tarea'}
                         </span>
                       </div>
                       {done ? (
@@ -386,7 +552,7 @@ export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: Tim
                         <button
                           type="button"
                           className="secondary"
-                          onClick={() => setCompletedIds((prev) => [...prev, item.id])}
+                          onClick={() => markPhaseCompleted(item.id)}
                         >
                           Marcar fase completada
                         </button>
@@ -400,8 +566,15 @@ export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: Tim
                           className="primary"
                           disabled={activeTimerId !== null}
                           onClick={() => {
+                            const dur = item.durationSeconds ?? 10;
                             setActiveTimerId(item.id);
-                            setSecondsLeft(item.durationSeconds ?? 10);
+                            setSecondsLeft(dur);
+                            void syncProgress({
+                              currentItemId: item.id,
+                              currentPhaseIndex: idx,
+                              activeTimerItemId: item.id,
+                              activeTimerEndsAt: new Date(Date.now() + dur * 1000).toISOString(),
+                            });
                           }}
                         >
                           {isRunningThis ? 'Temporizador en curso...' : 'Iniciar temporizador'}
@@ -425,9 +598,46 @@ export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: Tim
                           type="button"
                           className="secondary"
                           disabled={!evidenceByItem[item.id]?.trim()}
-                          onClick={() => setCompletedIds((prev) => [...prev, item.id])}
+                          onClick={() => markPhaseCompleted(item.id)}
                         >
                           Completar evidencia
+                        </button>
+                      </div>
+                    ) : null}
+
+                    {unlocked && !done && item.kind === 'LIVE_TEST' ? (
+                      <div style={{ marginTop: '0.6rem' }}>
+                        {liveCheckStatus[item.id]?.status === 'REJECTED' ? (
+                          <div className="alert error" style={{ marginBottom: '0.5rem' }}>
+                            <strong>Aún no aprobada</strong>
+                            {liveCheckStatus[item.id]?.reviewedByName
+                              ? ` por ${liveCheckStatus[item.id].reviewedByName}`
+                              : ''}
+                            {liveCheckStatus[item.id]?.note
+                              ? `: ${liveCheckStatus[item.id].note}`
+                              : '. Repasa y vuelve a explicarlo para continuar.'}
+                          </div>
+                        ) : (
+                          <div className="alert info" style={{ marginBottom: '0.5rem' }}>
+                            🎙️ <strong>Prueba en vivo:</strong> Explica lo aprendido a tu evaluador en la
+                            sección <strong>En Vivo</strong>. Debes esperar su aprobación manual para avanzar.
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          className="secondary"
+                          onClick={() => {
+                            void syncProgress({
+                              currentItemId: item.id,
+                              currentPhaseIndex: idx,
+                              requestLiveCheckItemId: item.id,
+                            });
+                            showToast('info', 'Se notificó al evaluador que estás listo para la prueba en vivo.');
+                          }}
+                        >
+                          {liveCheckStatus[item.id]?.status === 'REJECTED'
+                            ? 'Volver a solicitar evaluación en vivo'
+                            : 'Notificar al evaluador'}
                         </button>
                       </div>
                     ) : null}
@@ -556,7 +766,9 @@ export function TimeQuestRunner({ workspaceId, goal, onClose, onCompleted }: Tim
 
           {status === 'COMPLETED' ? (
             <div className="alert success">
-              ¡Time Quest completado! Tu solicitud de recompensa fue enviada a revisión manual.
+              {completionResult?.status === 'APPROVED'
+                ? `¡Time Quest completado y aprobado automáticamente! Se acreditaron +${completionResult.coinsAwarded} GoldyCoins.`
+                : '¡Time Quest completado! Tu solicitud de recompensa fue enviada a revisión manual.'}
             </div>
           ) : null}
         </div>

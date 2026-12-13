@@ -31,6 +31,7 @@ export const quizQuestionSchema = z.discriminatedUnion('kind', [
 export const quizPayloadSchema = z
   .object({
     passingScore: z.number().min(0).optional(),
+    minPassPercent: z.number().min(0).max(100).optional(),
     sourceMeta: z
       .object({
         provider: z.enum(['MANUAL', 'AI', 'NOTEBOOK_LM']).default('MANUAL'),
@@ -77,6 +78,7 @@ export type QuizAnswers = z.infer<typeof quizAnswersSchema>;
 export function sanitizeQuizForParticipant(payload: QuizPayload): unknown {
   return {
     passingScore: payload.passingScore ?? null,
+    minPassPercent: payload.minPassPercent ?? null,
     sourceMeta: payload.sourceMeta ?? null,
     questions: payload.questions.map((q) => {
       if (q.kind === 'MULTIPLE_CHOICE') {

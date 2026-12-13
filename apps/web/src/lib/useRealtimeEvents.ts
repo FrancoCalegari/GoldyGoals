@@ -21,6 +21,7 @@ const EVENT_TYPES = [
   'REDEMPTION_CREATED',
   'REDEMPTION_UPDATED',
   'MEMBERSHIP_UPDATED',
+  'TIME_QUEST_LIVE_UPDATE',
 ] as const;
 
 export function useRealtimeEvents(enabled: boolean, onEvent: (event: LiveEvent) => void): void {
@@ -47,7 +48,11 @@ export function useRealtimeEvents(enabled: boolean, onEvent: (event: LiveEvent) 
           if (parsed.type === 'COINS_RECEIVED') playSound('coin_received');
           else if (parsed.type === 'GOAL_CREATED') playSound('new_goal');
           else if (parsed.type === 'REWARD_CREATED') playSound('new_reward');
-          else playSound('notification');
+          else if (parsed.type === 'TIME_QUEST_LIVE_UPDATE') {
+            if (parsed.payload?.liveCheckRequested) playSound('notification');
+            else if (parsed.payload?.liveDecision === 'APPROVED') playSound('coin_received');
+            else if (parsed.payload?.liveDecision === 'REJECTED') playSound('quest_fail');
+          } else playSound('notification');
 
           onEventRef.current(parsed);
         } catch {

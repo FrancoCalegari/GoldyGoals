@@ -10,7 +10,8 @@ export type RealtimeEventType =
   | 'SUBMISSION_REVIEWED'
   | 'REDEMPTION_CREATED'
   | 'REDEMPTION_UPDATED'
-  | 'MEMBERSHIP_UPDATED';
+  | 'MEMBERSHIP_UPDATED'
+  | 'TIME_QUEST_LIVE_UPDATE';
 
 export interface RealtimeEvent {
   id: string;
@@ -37,6 +38,35 @@ export class EventBus {
     return () => {
       this.emitter.off(channel, listener);
     };
+  }
+
+  emitLive(
+    userIds: Iterable<string>,
+    input: {
+      workspaceId: string;
+      type: RealtimeEventType;
+      title: string;
+      body: string;
+      payload?: Record<string, unknown> | null;
+    },
+  ): void {
+    const createdAt = new Date().toISOString();
+    const seen = new Set<string>();
+    for (const userId of userIds) {
+      if (!userId || seen.has(userId)) continue;
+      seen.add(userId);
+      const event: RealtimeEvent = {
+        id: newId(),
+        userId,
+        workspaceId: input.workspaceId,
+        type: input.type,
+        title: input.title,
+        body: input.body,
+        payload: input.payload ?? null,
+        createdAt,
+      };
+      this.emitter.emit(`user:${userId}`, event);
+    }
   }
 
   notifyUser(

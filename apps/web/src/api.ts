@@ -29,24 +29,39 @@ export function clearTokens(): void {
   localStorage.removeItem(REFRESH_KEY);
 }
 
+export const UNAUTHORIZED_EVENT = 'goldygoals:unauthorized';
+
+let refreshInFlight: Promise<string | null> | null = null;
+
 async function refreshSession(): Promise<string | null> {
-  const { refreshToken } = getStoredTokens();
-  if (!refreshToken) return null;
+  if (refreshInFlight) return refreshInFlight;
 
-  const res = await fetch('/api/v1/auth/refresh', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ refreshToken }),
-  });
+  refreshInFlight = (async () => {
+    const { refreshToken } = getStoredTokens();
+    if (!refreshToken) return null;
 
-  if (!res.ok) {
-    clearTokens();
-    return null;
+    const res = await fetch('/api/v1/auth/refresh', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refreshToken }),
+    });
+
+    if (!res.ok) {
+      clearTokens();
+      window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+      return null;
+    }
+
+    const json = (await res.json()) as { data: { accessToken: string; refreshToken: string } };
+    saveTokens(json.data.accessToken, json.data.refreshToken);
+    return json.data.accessToken;
+  })();
+
+  try {
+    return await refreshInFlight;
+  } finally {
+    refreshInFlight = null;
   }
-
-  const json = (await res.json()) as { data: { accessToken: string; refreshToken: string } };
-  saveTokens(json.data.accessToken, json.data.refreshToken);
-  return json.data.accessToken;
 }
 
 export async function apiRequest<T>(
@@ -79,6 +94,9 @@ export async function apiRequest<T>(
         headers,
         body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
       });
+    } else {
+      clearTokens();
+      window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
     }
   }
 

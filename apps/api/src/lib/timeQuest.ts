@@ -12,7 +12,7 @@ export const timeQuestItemSchema = z
   .object({
     id: z.string().min(1).max(64),
     title: z.string().trim().min(1).max(200),
-    kind: z.enum(['CHECKLIST', 'TIMER', 'EVIDENCE', 'QUIZ']),
+    kind: z.enum(['CHECKLIST', 'TIMER', 'EVIDENCE', 'QUIZ', 'LIVE_TEST']),
     durationSeconds: z.number().int().min(5).max(14_400).nullable().optional(),
     minPassPercent: z.number().min(0).max(100).nullable().optional(),
     quizPayload: quizPayloadSchema.nullable().optional(),
@@ -65,6 +65,66 @@ export const timeQuestItemSubmissionSchema = z.object({
 });
 
 export type TimeQuestItemSubmission = z.infer<typeof timeQuestItemSubmissionSchema>;
+
+export interface LiveCheckEntry {
+  status: 'WAITING' | 'APPROVED' | 'REJECTED';
+  note?: string | null;
+  reviewedByName?: string | null;
+  updatedAt: string;
+}
+
+export interface TimeQuestLiveState {
+  currentItemId: string | null;
+  currentPhaseIndex: number;
+  completedItemIds: string[];
+  activeTimerItemId: string | null;
+  activeTimerEndsAt: string | null;
+  liveCheckStatus: Record<string, LiveCheckEntry>;
+  updatedAt: string;
+}
+
+export function createInitialLiveState(quest: QuestPayload, now = new Date().toISOString()): TimeQuestLiveState {
+  return {
+    currentItemId: quest.items[0]?.id ?? null,
+    currentPhaseIndex: 0,
+    completedItemIds: [],
+    activeTimerItemId: null,
+    activeTimerEndsAt: null,
+    liveCheckStatus: {},
+    updatedAt: now,
+  };
+}
+
+export function parseLiveState(raw: string | null, quest?: QuestPayload): TimeQuestLiveState {
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as Partial<TimeQuestLiveState>;
+      return {
+        currentItemId: parsed.currentItemId ?? quest?.items[0]?.id ?? null,
+        currentPhaseIndex: typeof parsed.currentPhaseIndex === 'number' ? parsed.currentPhaseIndex : 0,
+        completedItemIds: Array.isArray(parsed.completedItemIds) ? parsed.completedItemIds : [],
+        activeTimerItemId: parsed.activeTimerItemId ?? null,
+        activeTimerEndsAt: parsed.activeTimerEndsAt ?? null,
+        liveCheckStatus:
+          parsed.liveCheckStatus && typeof parsed.liveCheckStatus === 'object' ? parsed.liveCheckStatus : {},
+        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+      };
+    } catch {
+      // fall back to fresh state
+    }
+  }
+  return quest
+    ? createInitialLiveState(quest)
+    : {
+        currentItemId: null,
+        currentPhaseIndex: 0,
+        completedItemIds: [],
+        activeTimerItemId: null,
+        activeTimerEndsAt: null,
+        liveCheckStatus: {},
+        updatedAt: new Date().toISOString(),
+      };
+}
 
 export function getRequiredTimerSeconds(payload: QuestPayload): number {
   return payload.items.reduce(

@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS goals (
   difficulty TEXT NOT NULL DEFAULT 'COMMON' CHECK (difficulty IN ('COMMON', 'MEDIUM', 'HARD')),
   reward_coins INTEGER NOT NULL CHECK (reward_coins > 0),
   is_repeatable INTEGER NOT NULL DEFAULT 0 CHECK (is_repeatable IN (0, 1)),
+  auto_verify INTEGER NOT NULL DEFAULT 0 CHECK (auto_verify IN (0, 1)),
   due_date TEXT,
   status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'ARCHIVED')),
   quiz_payload TEXT,
@@ -103,7 +104,8 @@ CREATE TABLE IF NOT EXISTS time_quest_sessions (
   ended_at TEXT,
   elapsed_seconds INTEGER NOT NULL DEFAULT 0,
   fail_reason TEXT,
-  items_state TEXT
+  items_state TEXT,
+  live_state TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_tq_sessions_goal_member ON time_quest_sessions(goal_id, member_id, status);

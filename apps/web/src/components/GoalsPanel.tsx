@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { ApiError, apiRequest } from '../api';
+import { playSound } from '../lib/sound';
+import { showToast } from '../lib/toast';
 import type {
   GoalDifficulty,
   GoalItem,
@@ -28,6 +30,8 @@ import { TimeQuestRunner } from './TimeQuestRunner';
 interface GoalsPanelProps {
   workspace: WorkspaceDetail;
   refreshKey?: number;
+  liveTick?: number;
+  onOpenLive?: () => void;
   onWalletUpdated: () => Promise<void>;
 }
 
@@ -68,14 +72,19 @@ function makeEmptyQuestItem(idx: number): DraftQuestItem {
   };
 }
 
-export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: GoalsPanelProps) {
+export function GoalsPanel({
+  workspace,
+  refreshKey = 0,
+  liveTick = 0,
+  onOpenLive,
+  onWalletUpdated,
+}: GoalsPanelProps) {
   const [goals, setGoals] = useState<GoalItem[]>([]);
   const [submissions, setSubmissions] = useState<SubmissionItem[]>([]);
   const [groupFilter, setGroupFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ACTIVE' | 'ARCHIVED' | 'ALL'>('ACTIVE');
   const [difficultyFilter, setDifficultyFilter] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
 
   // Create / Edit modal state
   const [showGoalModal, setShowGoalModal] = useState(false);
@@ -87,6 +96,8 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
   const [rewardCoins, setRewardCoins] = useState(25);
   const [groupId, setGroupId] = useState('');
   const [isRepeatable, setIsRepeatable] = useState(false);
+  const [autoVerify, setAutoVerify] = useState(false);
+  const [quizMinPassPercent, setQuizMinPassPercent] = useState(70);
   const [questions, setQuestions] = useState<DraftQuestion[]>([makeEmptyQuestion(1)]);
   const [sequential, setSequential] = useState(true);
   const [strictFocus, setStrictFocus] = useState(true);
@@ -130,7 +141,7 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
       setGoals(gList);
       setSubmissions(sList);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Error cargando metas');
+      showToast('error', err instanceof ApiError ? err.message : 'Error cargando metas');
     }
   }, [workspace.id, groupFilter, statusFilter, difficultyFilter]);
 
@@ -139,6 +150,7 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
   }, [loadData, refreshKey]);
 
   function openCreateModal() {
+    setError(null);
     setEditingGoalId(null);
     setTitle('');
     setDescription('');
@@ -147,6 +159,8 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
     setRewardCoins(25);
     setGroupId('');
     setIsRepeatable(false);
+    setAutoVerify(false);
+    setQuizMinPassPercent(70);
     setQuestions([makeEmptyQuestion(1)]);
     setSequential(true);
     setStrictFocus(true);
@@ -156,6 +170,7 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
   }
 
   function openEditModal(g: GoalItem) {
+    setError(null);
     setEditingGoalId(g.id);
     setTitle(g.title);
     setDescription(g.description);
@@ -164,6 +179,8 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
     setRewardCoins(g.rewardCoins);
     setGroupId(g.groupId ?? '');
     setIsRepeatable(g.isRepeatable);
+    setAutoVerify(Boolean(g.autoVerify));
+    setQuizMinPassPercent(g.quizPayload?.minPassPercent ?? 70);
     setQuestions(fromQuizPayload(g.quizPayload));
     if (g.questPayload) {
       setSequential(g.questPayload.sequential ?? true);
@@ -191,9 +208,15 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
   async function handleSaveGoal(e: FormEvent) {
     e.preventDefault();
     setError(null);
-    setNotice(null);
     try {
-      const quizPayload = type === 'QUIZ' ? toQuizPayload(questions) : undefined;
+      const effectiveAutoVerify = type === 'PARTICIPATION' ? false : autoVerify;
+      const quizPayload =
+        type === 'QUIZ'
+          ? {
+              ...toQuizPayload(questions),
+              minPassPercent: effectiveAutoVerify ? quizMinPassPercent : undefined,
+            }
+          : undefined;
 
       let questPayload: QuestPayload | undefined;
       if (type === 'TIME_QUEST') {
@@ -222,11 +245,12 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
             rewardCoins,
             groupId: workspace.type === 'INSTITUTION' ? groupId || null : undefined,
             isRepeatable,
+            autoVerify: effectiveAutoVerify,
             quizPayload,
             questPayload,
           },
         });
-        setNotice('Objetivo actualizado.');
+        showToast('success', 'Objetivo actualizado.');
       } else {
         await apiRequest(`/workspaces/${workspace.id}/goals`, {
           method: 'POST',
@@ -238,55 +262,55 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
             rewardCoins,
             groupId: groupId || null,
             isRepeatable,
+            autoVerify: effectiveAutoVerify,
             quizPayload,
             questPayload,
           },
         });
-        setNotice('Objetivo creado correctamente.');
+        showToast('success', 'Objetivo creado correctamente.');
       }
 
       setShowGoalModal(false);
       setEditingGoalId(null);
       await loadData();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'No se pudo guardar el objetivo');
+      const msg = err instanceof ApiError ? err.message : 'No se pudo guardar el objetivo';
+      setError(msg);
+      showToast('error', msg);
     }
   }
 
   async function handleToggleGoalStatus(g: GoalItem) {
-    setError(null);
-    setNotice(null);
     const nextStatus = g.status === 'ACTIVE' ? 'ARCHIVED' : 'ACTIVE';
     try {
       await apiRequest(`/workspaces/${workspace.id}/goals/${g.id}`, {
         method: 'PATCH',
         body: { status: nextStatus },
       });
-      setNotice(nextStatus === 'ARCHIVED' ? 'Meta archivada.' : 'Meta reactivada.');
+      showToast('success', nextStatus === 'ARCHIVED' ? 'Meta archivada.' : 'Meta reactivada.');
       await loadData();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'No se pudo cambiar el estado');
+      showToast('error', err instanceof ApiError ? err.message : 'No se pudo cambiar el estado');
     }
   }
 
   async function handleDeleteGoal() {
     if (!confirmDeleteGoal) return;
-    setError(null);
-    setNotice(null);
     try {
       await apiRequest(`/workspaces/${workspace.id}/goals/${confirmDeleteGoal.id}`, {
         method: 'DELETE',
       });
       setConfirmDeleteGoal(null);
-      setNotice('Meta eliminada.');
+      showToast('success', 'Meta eliminada.');
       await loadData();
     } catch (err) {
       setConfirmDeleteGoal(null);
-      setError(err instanceof ApiError ? err.message : 'No se pudo eliminar la meta');
+      showToast('error', err instanceof ApiError ? err.message : 'No se pudo eliminar la meta');
     }
   }
 
   function openSubmitModal(goal: GoalItem) {
+    setError(null);
     setActiveGoal(goal);
     setEvidenceText('');
     const init: Record<string, QuizAnswer> = {};
@@ -302,30 +326,42 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
     e.preventDefault();
     if (!activeGoal) return;
     setError(null);
-    setNotice(null);
     try {
       const body =
         activeGoal.type === 'QUIZ'
           ? { answersPayload: Object.values(quizAnswers) }
           : { evidenceText };
 
-      await apiRequest(`/workspaces/${workspace.id}/goals/${activeGoal.id}/submit`, {
-        method: 'POST',
-        body,
-      });
+      const res = await apiRequest<{ status: string; coinsAwarded: number; reviewNote?: string | null }>(
+        `/workspaces/${workspace.id}/goals/${activeGoal.id}/submit`,
+        {
+          method: 'POST',
+          body,
+        },
+      );
 
       setActiveGoal(null);
-      setNotice('Entrega enviada a revisión manual.');
+      if (res.status === 'APPROVED') {
+        playSound('coin_received');
+        showToast('success', `¡Meta aprobada automáticamente! +${res.coinsAwarded} GoldyCoins acreditadas.`);
+        await onWalletUpdated();
+      } else if (res.status === 'REJECTED') {
+        playSound('quest_fail');
+        showToast('error', res.reviewNote || 'No alcanzaste el porcentaje mínimo para aprobar.');
+      } else {
+        showToast('info', 'Entrega enviada a revisión manual.');
+      }
       await loadData();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Error al enviar entrega');
+      const msg = err instanceof ApiError ? err.message : 'Error al enviar entrega';
+      setError(msg);
+      showToast('error', msg);
     }
   }
 
   async function handleReviewDecision(decision: 'APPROVED' | 'REJECTED') {
     if (!reviewingSub) return;
     setError(null);
-    setNotice(null);
     try {
       await apiRequest(`/workspaces/${workspace.id}/submissions/${reviewingSub.id}/review`, {
         method: 'POST',
@@ -336,15 +372,16 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
         },
       });
       setReviewingSub(null);
-      setNotice(
-        decision === 'APPROVED'
-          ? 'Entrega aprobada y GoldyCoins acreditadas.'
-          : 'Entrega rechazada.',
+      showToast(
+        decision === 'APPROVED' ? 'success' : 'info',
+        decision === 'APPROVED' ? 'Entrega aprobada y GoldyCoins acreditadas.' : 'Entrega rechazada.',
       );
       await loadData();
       await onWalletUpdated();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Error al revisar entrega');
+      const msg = err instanceof ApiError ? err.message : 'Error al revisar entrega';
+      setError(msg);
+      showToast('error', msg);
     }
   }
 
@@ -352,7 +389,6 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
     e.preventDefault();
     if (!awardGoal || !awardMemberId) return;
     setError(null);
-    setNotice(null);
     try {
       await apiRequest(`/workspaces/${workspace.id}/goals/${awardGoal.id}/award`, {
         method: 'POST',
@@ -364,11 +400,13 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
       setAwardGoal(null);
       setAwardMemberId('');
       setAwardNote('');
-      setNotice('GoldyCoins otorgadas por participación.');
+      showToast('success', 'GoldyCoins otorgadas por participación.');
       await loadData();
       await onWalletUpdated();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Error al otorgar GoldyCoins');
+      const msg = err instanceof ApiError ? err.message : 'Error al otorgar GoldyCoins';
+      setError(msg);
+      showToast('error', msg);
     }
   }
 
@@ -432,6 +470,12 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
             </select>
           ) : null}
 
+          {onOpenLive ? (
+            <button type="button" className="secondary" onClick={onOpenLive}>
+              📡 Modo en vivo
+            </button>
+          ) : null}
+
           {canCreate ? (
             <button type="button" className="primary" onClick={openCreateModal}>
               + Nueva meta / quiz
@@ -439,9 +483,6 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
           ) : null}
         </div>
       </div>
-
-      {error ? <div className="alert error">{error}</div> : null}
-      {notice ? <div className="alert success">{notice}</div> : null}
 
       {pendingToReview.length > 0 ? (
         <div className="card" style={{ marginBottom: '1.25rem', borderColor: '#f59e0b' }}>
@@ -519,6 +560,10 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
                       <span aria-hidden="true">{diffMeta.icon}</span> {diffMeta.label}
                     </span>
                     <span className="badge info">{g.type}</span>
+                    {g.autoVerify ? <span className="badge approved">⚡ Auto-verificación</span> : null}
+                    {g.questPayload?.items.some((it) => it.kind === 'LIVE_TEST') ? (
+                      <span className="badge pending">🎙️ Prueba en vivo</span>
+                    ) : null}
                     {g.status === 'ARCHIVED' ? <span className="badge rejected">Archivada</span> : null}
                     {g.groupName ? <span className="badge">{g.groupName}</span> : null}
                   </div>
@@ -731,7 +776,7 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
             />
           </div>
 
-          <label className="inline-check" style={{ marginBottom: '1rem' }}>
+          <label className="inline-check" style={{ marginBottom: '0.6rem' }}>
             <input
               type="checkbox"
               checked={isRepeatable}
@@ -739,6 +784,33 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
             />
             Permitir completar múltiples veces
           </label>
+
+          {type !== 'PARTICIPATION' ? (
+            <label className="inline-check" style={{ marginBottom: '0.75rem' }}>
+              <input
+                type="checkbox"
+                checked={autoVerify}
+                onChange={(e) => setAutoVerify(e.target.checked)}
+              />
+              Corroboración automática (acredita GoldyCoins al completar y aprobar sin revisión)
+            </label>
+          ) : null}
+
+          {type === 'QUIZ' && autoVerify ? (
+            <div className="field">
+              <label htmlFor="goal-quiz-pass">Porcentaje mínimo para aprobar (%)</label>
+              <input
+                id="goal-quiz-pass"
+                type="number"
+                min={0}
+                max={100}
+                value={quizMinPassPercent}
+                onChange={(e) => setQuizMinPassPercent(Number(e.target.value))}
+              />
+            </div>
+          ) : null}
+
+          {error ? <div className="alert error">{error}</div> : null}
 
           {type === 'TIME_QUEST' ? (
             <div>
@@ -815,11 +887,18 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
                       }}
                     >
                       <option value="TIMER">Temporizador en foco (TIMER)</option>
+                      <option value="LIVE_TEST">Prueba en vivo con evaluador (LIVE_TEST)</option>
                       <option value="QUIZ">Cuestionario con % mínimo (QUIZ)</option>
                       <option value="EVIDENCE">Tarea con evidencia (EVIDENCE)</option>
                       <option value="CHECKLIST">Checklist simple (CHECKLIST)</option>
                     </select>
                   </div>
+                  {it.kind === 'LIVE_TEST' ? (
+                    <p className="muted" style={{ fontSize: '0.84rem', marginTop: 0 }}>
+                      🎙️ En esta fase, el participante debe esperar en la sección en vivo a que el creador
+                      apruebe manualmente su explicación para desbloquear la siguiente fase.
+                    </p>
+                  ) : null}
                   <div className="field">
                     <label htmlFor={`tq-title-${idx}`}>Nombre de la fase</label>
                     <input
@@ -961,6 +1040,7 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
       >
         {activeGoal ? (
           <form onSubmit={handleSubmitGoal}>
+            {error ? <div className="alert error">{error}</div> : null}
             {activeGoal.type === 'QUIZ' && activeGoal.quizPayload ? (
               activeGoal.quizPayload.questions.map((q, idx) => {
                 const ans = quizAnswers[q.id] ?? { questionId: q.id };
@@ -1242,9 +1322,19 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
       <TimeQuestRunner
         workspaceId={workspace.id}
         goal={activeTimeQuest}
+        liveTick={liveTick}
         onClose={() => setActiveTimeQuest(null)}
-        onCompleted={async () => {
-          setNotice('Time Quest enviado a revisión manual.');
+        onCompleted={async (result) => {
+          if (result.status === 'APPROVED') {
+            showToast(
+              'success',
+              `¡Time Quest aprobado automáticamente! +${result.coinsAwarded} GoldyCoins acreditadas.`,
+            );
+            playSound('coin_received');
+            await onWalletUpdated();
+          } else {
+            showToast('info', 'Time Quest enviado a revisión manual.');
+          }
           await loadData();
         }}
       />

@@ -1083,3 +1083,316 @@ test('12. Goal difficulty system: COMMON default, MEDIUM, HARD, update & filter'
     await app.close();
   }
 });
+
+test('13. Goal autoVerify: instant coin credit on TASK, QUIZ pass/fail threshold retry, and TIME_QUEST', async () => {
+  const { app, db } = await buildApp({ dbPath: ':memory:' });
+  try {
+    const regA = await jsonReq(app, 'POST', '/api/v1/auth/register', {
+      body: { name: 'Ana', email: 'ana.av@example.com', password: 'Password123!' },
+    });
+    const tokenA = regA.body.data.accessToken as string;
+    const ws = regA.body.data.workspaces[0];
+
+    const regB = await jsonReq(app, 'POST', '/api/v1/auth/register', {
+      body: { name: 'Luis', email: 'luis.av@example.com', password: 'Password123!', inviteCode: ws.inviteCode },
+    });
+    const tokenB = regB.body.data.accessToken as string;
+
+    // 1. TASK with autoVerify=true -> immediate APPROVED + coin credit
+    const taskRes = await jsonReq(app, 'POST', `/api/v1/workspaces/${ws.id}/goals`, {
+      token: tokenA,
+      body: { title: 'Tender cama', type: 'TASK', rewardCoins: 25, autoVerify: true },
+    });
+    assert.equal(taskRes.status, 201);
+    assert.equal(taskRes.body.data.autoVerify, true);
+
+    const taskSubmit = await jsonReq(app, 'POST', `/api/v1/workspaces/${ws.id}/goals/${taskRes.body.data.id}/submit`, {
+      token: tokenB,
+      body: { evidenceText: 'Lista!' },
+    });
+    assert.equal(taskSubmit.status, 201);
+    assert.equal(taskSubmit.body.data.status, 'APPROVED');
+    assert.equal(taskSubmit.body.data.coinsAwarded, 25);
+    assert.equal(taskSubmit.body.data.balanceAfter, 25);
+
+    // 2. QUIZ with autoVerify=true and minPassPercent=70 -> fail below threshold (allows retry), pass above
+    const quizRes = await jsonReq(app, 'POST', `/api/v1/workspaces/${ws.id}/goals`, {
+      token: tokenA,
+      body: {
+        title: 'Quiz rápido',
+        type: 'QUIZ',
+        rewardCoins: 40,
+        autoVerify: true,
+        quizPayload: {
+          minPassPercent: 70,
+          questions: [
+            {
+              id: 'q1',
+              kind: 'MULTIPLE_CHOICE',
+              prompt: '2+2?',
+              options: ['3', '4'],
+              correctOptionIndex: 1,
+              points: 10,
+            },
+            {
+              id: 'q2',
+              kind: 'TRUE_FALSE',
+              prompt: 'El sol sale de día',
+              correctBoolean: true,
+              points: 10,
+            },
+          ],
+        },
+      },
+    });
+    assert.equal(quizRes.status, 201);
+    const quizGoalId = quizRes.body.data.id as string;
+
+    const failAttempt = await jsonReq(app, 'POST', `/api/v1/workspaces/${ws.id}/goals/${quizGoalId}/submit`, {
+      token: tokenB,
+      body: {
+        answersPayload: [
+          { questionId: 'q1', selectedOptionIndex: 1 },
+          { questionId: 'q2', selectedBoolean: false },
+        ],
+      },
+    });
+    assert.equal(failAttempt.status, 201);
+    assert.equal(failAttempt.body.data.status, 'REJECTED');
+    assert.equal(failAttempt.body.data.coinsAwarded, 0);
+
+    const passAttempt = await jsonReq(app, 'POST', `/api/v1/workspaces/${ws.id}/goals/${quizGoalId}/submit`, {
+      token: tokenB,
+      body: {
+        answersPayload: [
+          { questionId: 'q1', selectedOptionIndex: 1 },
+          { questionId: 'q2', selectedBoolean: true },
+        ],
+      },
+    });
+    assert.equal(passAttempt.status, 201);
+    assert.equal(passAttempt.body.data.status, 'APPROVED');
+    assert.equal(passAttempt.body.data.coinsAwarded, 40);
+    assert.equal(passAttempt.body.data.balanceAfter, 65);
+
+    // 3. TIME_QUEST with autoVerify=true -> immediate APPROVED on finish
+    const tqRes = await jsonReq(app, 'POST', `/api/v1/workspaces/${ws.id}/goals`, {
+      token: tokenA,
+      body: {
+        title: 'Estudio automático',
+        type: 'TIME_QUEST',
+        rewardCoins: 60,
+        autoVerify: true,
+        questPayload: {
+          sequential: true,
+          strictFocus: true,
+          graceSeconds: 0,
+          items: [
+            { id: 't1', title: 'Concentración', kind: 'TIMER', durationSeconds: 5 },
+            {
+              id: 'q1',
+              title: 'Comprobación',
+              kind: 'QUIZ',
+              minPassPercent: 80,
+              quizPayload: {
+                questions: [
+                  { id: 'qq1', kind: 'TRUE_FALSE', prompt: '¿Estudiaste?', correctBoolean: true, points: 10 },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    });
+    assert.equal(tqRes.status, 201);
+    const tqId = tqRes.body.data.id as string;
+
+    const startRes = await jsonReq(app, 'POST', `/api/v1/workspaces/${ws.id}/goals/${tqId}/time-quest/start`, {
+      token: tokenB,
+      body: {},
+    });
+    assert.equal(startRes.status, 201);
+    const sessionId = startRes.body.data.sessionId as string;
+
+    db.prepare('UPDATE time_quest_sessions SET started_at = ? WHERE id = ?').run(
+      new Date(Date.now() - 10_000).toISOString(),
+      sessionId,
+    );
+
+    const finishRes = await jsonReq(
+      app,
+      'POST',
+      `/api/v1/workspaces/${ws.id}/goals/${tqId}/time-quest/${sessionId}/finish`,
+      {
+        token: tokenB,
+        body: {
+          completedItemIds: ['t1', 'q1'],
+          itemSubmissions: [{ itemId: 'q1', answersPayload: [{ questionId: 'qq1', selectedBoolean: true }] }],
+        },
+      },
+    );
+    assert.equal(finishRes.status, 201);
+    assert.equal(finishRes.body.data.status, 'APPROVED');
+    assert.equal(finishRes.body.data.coinsAwarded, 60);
+    assert.equal(finishRes.body.data.balanceAfter, 125);
+  } finally {
+    await app.close();
+  }
+});
+
+test('14. Live Mode & LIVE_TEST phase: live progress feed, creator manual approve/reject gate & completion', async () => {
+  const { app, db } = await buildApp({ dbPath: ':memory:' });
+  try {
+    const regFranco = await jsonReq(app, 'POST', '/api/v1/auth/register', {
+      body: { name: 'Franco', email: 'franco.live@example.com', password: 'Password123!' },
+    });
+    const tokenFranco = regFranco.body.data.accessToken as string;
+    const ws = regFranco.body.data.workspaces[0];
+
+    const regDani = await jsonReq(app, 'POST', '/api/v1/auth/register', {
+      body: { name: 'Dani', email: 'dani.live@example.com', password: 'Password123!', inviteCode: ws.inviteCode },
+    });
+    const tokenDani = regDani.body.data.accessToken as string;
+
+    const liveGoal = await jsonReq(app, 'POST', `/api/v1/workspaces/${ws.id}/goals`, {
+      token: tokenFranco,
+      body: {
+        title: 'Estudio + Llamada en vivo',
+        type: 'TIME_QUEST',
+        difficulty: 'MEDIUM',
+        rewardCoins: 90,
+        autoVerify: true,
+        questPayload: {
+          sequential: true,
+          strictFocus: true,
+          graceSeconds: 0,
+          items: [
+            { id: 't1', title: 'Estudiar tema 1', kind: 'TIMER', durationSeconds: 5 },
+            { id: 'l1', title: 'Explicar en llamada', kind: 'LIVE_TEST' },
+            {
+              id: 'q1',
+              title: 'Quiz final',
+              kind: 'QUIZ',
+              minPassPercent: 80,
+              quizPayload: {
+                questions: [
+                  { id: 'qq1', kind: 'TRUE_FALSE', prompt: '¿Listo?', correctBoolean: true, points: 10 },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    });
+    assert.equal(liveGoal.status, 201);
+    const goalId = liveGoal.body.data.id as string;
+
+    const started = await jsonReq(app, 'POST', `/api/v1/workspaces/${ws.id}/goals/${goalId}/time-quest/start`, {
+      token: tokenDani,
+      body: {},
+    });
+    assert.equal(started.status, 201);
+    const sessionId = started.body.data.sessionId as string;
+
+    // Live feed shows RUNNING session for Franco (creator)
+    const liveFeedFranco = await jsonReq(app, 'GET', `/api/v1/workspaces/${ws.id}/time-quest/live`, {
+      token: tokenFranco,
+    });
+    assert.equal(liveFeedFranco.status, 200);
+    assert.equal(liveFeedFranco.body.data.length, 1);
+    assert.equal(liveFeedFranco.body.data[0].status, 'RUNNING');
+    assert.equal(liveFeedFranco.body.data[0].canEvaluateLive, true);
+    assert.equal(liveFeedFranco.body.data[0].liveState.currentItemId, 't1');
+
+    // Dani cannot self-mark LIVE_TEST 'l1' as completed in progress; requesting check sets WAITING
+    const progRes = await jsonReq(
+      app,
+      'POST',
+      `/api/v1/workspaces/${ws.id}/goals/${goalId}/time-quest/${sessionId}/progress`,
+      {
+        token: tokenDani,
+        body: {
+          currentItemId: 'l1',
+          currentPhaseIndex: 1,
+          completedItemIds: ['t1', 'l1'],
+          requestLiveCheckItemId: 'l1',
+        },
+      },
+    );
+    assert.equal(progRes.status, 200);
+    assert.deepEqual(progRes.body.data.liveState.completedItemIds, ['t1']);
+    assert.equal(progRes.body.data.liveState.liveCheckStatus.l1.status, 'WAITING');
+
+    // Simulate timer elapsed -> finish must fail with 409 LIVE_CHECK_NOT_APPROVED before Franco approves
+    db.prepare('UPDATE time_quest_sessions SET started_at = ? WHERE id = ?').run(
+      new Date(Date.now() - 10_000).toISOString(),
+      sessionId,
+    );
+
+    const blockedFinish = await jsonReq(
+      app,
+      'POST',
+      `/api/v1/workspaces/${ws.id}/goals/${goalId}/time-quest/${sessionId}/finish`,
+      {
+        token: tokenDani,
+        body: {
+          completedItemIds: ['t1', 'l1', 'q1'],
+          itemSubmissions: [{ itemId: 'q1', answersPayload: [{ questionId: 'qq1', selectedBoolean: true }] }],
+        },
+      },
+    );
+    assert.equal(blockedFinish.status, 409);
+    assert.equal(blockedFinish.body.error?.code, 'LIVE_CHECK_NOT_APPROVED');
+
+    // Dani cannot self-approve her own LIVE_TEST
+    const selfDecision = await jsonReq(
+      app,
+      'POST',
+      `/api/v1/workspaces/${ws.id}/goals/${goalId}/time-quest/${sessionId}/live-decision`,
+      { token: tokenDani, body: { itemId: 'l1', decision: 'APPROVED' } },
+    );
+    assert.equal(selfDecision.status, 403);
+
+    // Franco rejects first, then approves
+    const rej = await jsonReq(
+      app,
+      'POST',
+      `/api/v1/workspaces/${ws.id}/goals/${goalId}/time-quest/${sessionId}/live-decision`,
+      { token: tokenFranco, body: { itemId: 'l1', decision: 'REJECTED', note: 'Falta explicar punto 2' } },
+    );
+    assert.equal(rej.status, 200);
+    assert.equal(rej.body.data.liveState.liveCheckStatus.l1.status, 'REJECTED');
+    assert.equal(rej.body.data.liveState.completedItemIds.includes('l1'), false);
+
+    const appv = await jsonReq(
+      app,
+      'POST',
+      `/api/v1/workspaces/${ws.id}/goals/${goalId}/time-quest/${sessionId}/live-decision`,
+      { token: tokenFranco, body: { itemId: 'l1', decision: 'APPROVED', note: 'Muy claro!' } },
+    );
+    assert.equal(appv.status, 200);
+    assert.equal(appv.body.data.liveState.liveCheckStatus.l1.status, 'APPROVED');
+    assert.equal(appv.body.data.liveState.completedItemIds.includes('l1'), true);
+    assert.equal(appv.body.data.liveState.currentItemId, 'q1');
+
+    // Now Dani completes q1 and finishes -> autoVerify credits +90 coins
+    const finalFinish = await jsonReq(
+      app,
+      'POST',
+      `/api/v1/workspaces/${ws.id}/goals/${goalId}/time-quest/${sessionId}/finish`,
+      {
+        token: tokenDani,
+        body: {
+          completedItemIds: ['t1', 'l1', 'q1'],
+          itemSubmissions: [{ itemId: 'q1', answersPayload: [{ questionId: 'qq1', selectedBoolean: true }] }],
+        },
+      },
+    );
+    assert.equal(finalFinish.status, 201);
+    assert.equal(finalFinish.body.data.status, 'APPROVED');
+    assert.equal(finalFinish.body.data.coinsAwarded, 90);
+    assert.equal(finalFinish.body.data.balanceAfter, 90);
+  } finally {
+    await app.close();
+  }
+});

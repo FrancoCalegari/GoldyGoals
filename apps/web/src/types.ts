@@ -110,6 +110,7 @@ export type QuizQuestion =
 
 export interface QuizPayload {
   passingScore?: number | null;
+  minPassPercent?: number | null;
   sourceMeta?: {
     provider: 'MANUAL' | 'AI' | 'NOTEBOOK_LM';
     sourceRef?: string;
@@ -120,10 +121,47 @@ export interface QuizPayload {
 export interface TimeQuestItem {
   id: string;
   title: string;
-  kind: 'CHECKLIST' | 'TIMER' | 'EVIDENCE' | 'QUIZ';
+  kind: 'CHECKLIST' | 'TIMER' | 'EVIDENCE' | 'QUIZ' | 'LIVE_TEST';
   durationSeconds?: number | null;
   minPassPercent?: number | null;
   quizPayload?: QuizPayload | null;
+}
+
+export interface LiveCheckEntry {
+  status: 'WAITING' | 'APPROVED' | 'REJECTED';
+  note?: string | null;
+  reviewedByName?: string | null;
+  updatedAt: string;
+}
+
+export interface TimeQuestLiveState {
+  currentItemId: string | null;
+  currentPhaseIndex: number;
+  completedItemIds: string[];
+  activeTimerItemId: string | null;
+  activeTimerEndsAt: string | null;
+  liveCheckStatus: Record<string, LiveCheckEntry>;
+  updatedAt: string;
+}
+
+export interface LiveTimeQuestSession {
+  sessionId: string;
+  goalId: string;
+  goalTitle: string;
+  goalDifficulty: GoalDifficulty;
+  rewardCoins: number;
+  createdByMemberId: string;
+  participantMemberId: string;
+  participantName: string;
+  participantAvatarUrl: string | null;
+  status: 'RUNNING' | 'COMPLETED' | 'FAILED' | 'STOPPED';
+  startedAt: string;
+  endedAt: string | null;
+  elapsedSeconds: number;
+  failReason: string | null;
+  canEvaluateLive: boolean;
+  questPayload: QuestPayload | null;
+  liveState: TimeQuestLiveState;
 }
 
 export interface QuestPayload {
@@ -146,6 +184,7 @@ export interface GoalItem {
   difficulty: GoalDifficulty;
   rewardCoins: number;
   isRepeatable: boolean;
+  autoVerify: boolean;
   dueDate: string | null;
   status: 'ACTIVE' | 'ARCHIVED';
   quizPayload: QuizPayload | null;

@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { ApiError, apiRequest } from '../api';
+import { showToast } from '../lib/toast';
 import type { InstitutionAdminSummary } from '../types';
 
 interface AdminPanelProps {
@@ -12,15 +13,13 @@ export function AdminPanel({ onWorkspaceChanged }: AdminPanelProps) {
   const [adminName, setAdminName] = useState('');
   const [adminEmail, setAdminEmail] = useState('');
   const [adminPassword, setAdminPassword] = useState('');
-  const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState<string | null>(null);
 
   async function loadInstitutions() {
     try {
       const list = await apiRequest<InstitutionAdminSummary[]>('/admin/institutions');
       setInstitutions(list);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Error cargando instituciones');
+      showToast('error', err instanceof ApiError ? err.message : 'Error cargando instituciones');
     }
   }
 
@@ -30,8 +29,6 @@ export function AdminPanel({ onWorkspaceChanged }: AdminPanelProps) {
 
   async function handleCreate(e: FormEvent) {
     e.preventDefault();
-    setError(null);
-    setSuccess(null);
     try {
       const created = await apiRequest<{ name: string; inviteCode: string }>('/admin/institutions', {
         method: 'POST',
@@ -46,11 +43,11 @@ export function AdminPanel({ onWorkspaceChanged }: AdminPanelProps) {
       setAdminName('');
       setAdminEmail('');
       setAdminPassword('');
-      setSuccess(`Institución "${created.name}" creada. Código de invitación: ${created.inviteCode}`);
+      showToast('success', `Institución "${created.name}" creada. Código de invitación: ${created.inviteCode}`);
       await loadInstitutions();
       await onWorkspaceChanged();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'No se pudo crear la institución');
+      showToast('error', err instanceof ApiError ? err.message : 'No se pudo crear la institución');
     }
   }
 
@@ -61,9 +58,10 @@ export function AdminPanel({ onWorkspaceChanged }: AdminPanelProps) {
         method: 'PATCH',
         body: { status: nextStatus },
       });
+      showToast('info', `Institución "${inst.name}" actualizada a ${nextStatus}.`);
       await loadInstitutions();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'No se pudo actualizar el estado');
+      showToast('error', err instanceof ApiError ? err.message : 'No se pudo actualizar el estado');
     }
   }
 
@@ -71,8 +69,6 @@ export function AdminPanel({ onWorkspaceChanged }: AdminPanelProps) {
     <section className="grid" style={{ gridTemplateColumns: 'minmax(280px, 380px) 1fr' }}>
       <div className="card">
         <h2 style={{ marginBottom: '0.75rem' }}>Crear institución</h2>
-        {error ? <div className="alert error">{error}</div> : null}
-        {success ? <div className="alert success">{success}</div> : null}
 
         <form onSubmit={handleCreate}>
           <div className="field">

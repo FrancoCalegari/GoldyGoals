@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { ApiError, apiRequest, clearTokens, getStoredTokens } from './api';
+import { ApiError, apiRequest, clearTokens, getStoredTokens, UNAUTHORIZED_EVENT } from './api';
 import { AdminPanel } from './components/AdminPanel';
 import { AuthView } from './components/AuthView';
 import { GoalsPanel } from './components/GoalsPanel';
 import { InstitutionPanel } from './components/InstitutionPanel';
+import { LiveQuestBoard } from './components/LiveQuestBoard';
 import { Modal } from './components/Modal';
 import { NotificationBell } from './components/NotificationBell';
 import { PairingGate } from './components/PairingGate';
@@ -11,10 +12,17 @@ import { ProfileSettingsPanel } from './components/ProfileSettingsPanel';
 import { RewardsPanel } from './components/RewardsPanel';
 import { WalletPanel } from './components/WalletPanel';
 import { setGlobalSoundEnabled } from './lib/sound';
-import { useRealtimeEvents, type LiveEvent } from './lib/useRealtimeEvents';
-import type { AuthUser, NotificationItem, WorkspaceDetail, WorkspaceSummary } from './types';
+import { subscribeToasts, type StatusToast } from './lib/toast';
+import { useRealtimeEvents } from './lib/useRealtimeEvents';
+import type {
+  AuthUser,
+  LiveTimeQuestSession,
+  NotificationItem,
+  WorkspaceDetail,
+  WorkspaceSummary,
+} from './types';
 
-type Tab = 'goals' | 'rewards' | 'wallet' | 'institution' | 'profile' | 'admin';
+type Tab = 'goals' | 'live' | 'rewards' | 'wallet' | 'institution' | 'profile' | 'admin';
 type ThemeMode = 'system' | 'light' | 'dark';
 
 const THEME_STORAGE_KEY = 'goldygoals_theme';
@@ -49,8 +57,10 @@ export function App() {
 
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
-  const [toasts, setToasts] = useState<LiveEvent[]>([]);
+  const [toasts, setToasts] = useState<StatusToast[]>([]);
   const [refreshKey, setRefreshKey] = useState(0);
+  const [liveTick, setLiveTick] = useState(0);
+  const [liveRunningCount, setLiveRunningCount] = useState(0);
 
   const [showJoinModal, setShowJoinModal] = useState(false);
   const [joinCode, setJoinCode] = useState('');
@@ -113,8 +123,31 @@ export function App() {
   }, [loadMe]);
 
   useEffect(() => {
+    const onUnauthorized = () => {
+      setUser(null);
+      setWorkspaces([]);
+      setActiveWid(null);
+      setDetail(null);
+      setNotifications([]);
+      setUnreadCount(0);
+    };
+    window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+    return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+  }, []);
+
+  useEffect(() => {
     void loadWorkspaceDetail(activeWid);
   }, [activeWid, loadWorkspaceDetail]);
+
+  useEffect(() => {
+    if (!activeWid) {
+      setLiveRunningCount(0);
+      return;
+    }
+    apiRequest<LiveTimeQuestSession[]>(`/workspaces/${activeWid}/time-quest/live`)
+      .then((list) => setLiveRunningCount(list.filter((s) => s.status === 'RUNNING').length))
+      .catch(() => {});
+  }, [activeWid, liveTick, refreshKey]);
 
   const refreshAll = useCallback(async () => {
     await loadMe();
@@ -124,11 +157,36 @@ export function App() {
     setRefreshKey((k) => k + 1);
   }, [loadMe, activeWid, loadWorkspaceDetail]);
 
-  useRealtimeEvents(user !== null, (evt) => {
-    setToasts((prev) => [evt, ...prev].slice(0, 4));
+  const pushToast = useCallback((toast: StatusToast) => {
+    setToasts((prev) => [toast, ...prev].slice(0, 5));
     window.setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== evt.id));
+      setToasts((prev) => prev.filter((t) => t.id !== toast.id));
     }, 5500);
+  }, []);
+
+  useEffect(() => {
+    return subscribeToasts(pushToast);
+  }, [pushToast]);
+
+  useRealtimeEvents(user !== null, (evt) => {
+    if (evt.type === 'TIME_QUEST_LIVE_UPDATE') {
+      setLiveTick((k) => k + 1);
+      if (evt.payload?.liveCheckRequested || evt.payload?.liveDecision) {
+        pushToast({
+          id: evt.id,
+          kind: evt.payload?.liveDecision === 'APPROVED' ? 'success' : evt.payload?.liveDecision === 'REJECTED' ? 'error' : 'info',
+          title: evt.title,
+          message: evt.body,
+        });
+      }
+      return;
+    }
+    pushToast({
+      id: evt.id,
+      kind: evt.type === 'COINS_RECEIVED' ? 'success' : 'info',
+      title: evt.title,
+      message: evt.body,
+    });
     void refreshAll();
   });
 
@@ -300,6 +358,16 @@ export function App() {
             </button>
             <button
               type="button"
+              className={`tab-btn ${tab === 'live' ? 'selected' : ''}`}
+              onClick={() => setTab('live')}
+            >
+              {liveRunningCount > 0 ? (
+                <span className="live-dot" aria-hidden="true" style={{ marginRight: '0.4rem' }} />
+              ) : null}
+              📡 En Vivo{liveRunningCount > 0 ? ` (${liveRunningCount})` : ''}
+            </button>
+            <button
+              type="button"
               className={`tab-btn ${tab === 'rewards' ? 'selected' : ''}`}
               onClick={() => setTab('rewards')}
             >
@@ -359,7 +427,20 @@ export function App() {
       ) : detail ? (
         <>
           {tab === 'goals' ? (
-            <GoalsPanel workspace={detail} refreshKey={refreshKey} onWalletUpdated={refreshAll} />
+            <GoalsPanel
+              workspace={detail}
+              refreshKey={refreshKey}
+              liveTick={liveTick}
+              onOpenLive={() => setTab('live')}
+              onWalletUpdated={refreshAll}
+            />
+          ) : null}
+          {tab === 'live' ? (
+            <LiveQuestBoard
+              workspace={detail}
+              liveTick={liveTick}
+              onRunningCountChange={setLiveRunningCount}
+            />
           ) : null}
           {tab === 'rewards' ? (
             <RewardsPanel workspace={detail} refreshKey={refreshKey} onWalletUpdated={refreshAll} />
@@ -381,9 +462,24 @@ export function App() {
 
       <div className="toast-stack" aria-live="polite">
         {toasts.map((t) => (
-          <div key={t.id} className="toast">
-            <div style={{ fontWeight: 700 }}>{t.title}</div>
-            <div style={{ fontSize: '0.88rem', opacity: 0.92 }}>{t.body}</div>
+          <div
+            key={t.id}
+            className={`toast alert ${t.kind}`}
+            role={t.kind === 'error' ? 'alert' : 'status'}
+          >
+            <div>
+              {t.title ? <div style={{ fontWeight: 800, marginBottom: '0.15rem' }}>{t.title}</div> : null}
+              <div>{t.message}</div>
+            </div>
+            <button
+              type="button"
+              className="secondary"
+              aria-label="Cerrar notificación"
+              style={{ minHeight: '28px', padding: '0.1rem 0.45rem', fontSize: '0.8rem', flexShrink: 0 }}
+              onClick={() => setToasts((prev) => prev.filter((item) => item.id !== t.id))}
+            >
+              ✕
+            </button>
           </div>
         ))}
       </div>
