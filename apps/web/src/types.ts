@@ -4,6 +4,7 @@ export type WorkspaceStatus = 'PENDING_PAIRING' | 'ACTIVE' | 'SUSPENDED';
 export type MemberRole = 'COUPLE_PARTNER' | 'INSTITUTION_ADMIN' | 'TEACHER' | 'STUDENT';
 export type MemberStatus = 'PENDING_APPROVAL' | 'ACTIVE' | 'REJECTED' | 'SUSPENDED';
 
+export type GoalDifficulty = 'COMMON' | 'MEDIUM' | 'HARD';
 export type RewardRarity = 'COMMON' | 'RARE' | 'EPIC' | 'LEGENDARY' | 'MYTHIC';
 export type ParticleEffect = 'NONE' | 'SPARKLES' | 'CONFETTI' | 'GOLD_RAIN' | 'FIREWORKS' | 'AURA';
 
@@ -142,6 +143,7 @@ export interface GoalItem {
   title: string;
   description: string;
   type: 'TASK' | 'CHALLENGE' | 'QUIZ' | 'PARTICIPATION' | 'TIME_QUEST';
+  difficulty: GoalDifficulty;
   rewardCoins: number;
   isRepeatable: boolean;
   dueDate: string | null;

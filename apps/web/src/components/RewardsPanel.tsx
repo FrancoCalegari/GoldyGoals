@@ -311,6 +311,14 @@ export function RewardsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Rew
               className={`card reward-card rarity-${r.rarity} effect-${r.particleEffect}`}
               style={{ opacity: r.isActive ? 1 : 0.72 }}
             >
+              {r.particleEffect !== 'NONE' ? (
+                <div className="reward-particles" aria-hidden="true">
+                  {Array.from({ length: 12 }).map((_, i) => (
+                    <span key={i} className="rp" />
+                  ))}
+                </div>
+              ) : null}
+
               {r.bannerUrl ? (
                 <div className="reward-banner">
                   <img src={r.bannerUrl} alt={`Banner de ${r.title}`} />

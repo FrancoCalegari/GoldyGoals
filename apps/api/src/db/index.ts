@@ -53,6 +53,7 @@ function runMigrations(db: Db): void {
 
   if (goalTableDef && !goalTableDef.sql.includes('TIME_QUEST')) {
     const hasQuestPayload = hasColumn(db, 'goals', 'quest_payload');
+    const hasDifficulty = hasColumn(db, 'goals', 'difficulty');
     db.exec('PRAGMA foreign_keys = OFF;');
     db.exec('BEGIN IMMEDIATE;');
     try {
@@ -65,6 +66,7 @@ function runMigrations(db: Db): void {
           title TEXT NOT NULL,
           description TEXT NOT NULL DEFAULT '',
           type TEXT NOT NULL CHECK (type IN ('TASK', 'CHALLENGE', 'QUIZ', 'PARTICIPATION', 'TIME_QUEST')),
+          difficulty TEXT NOT NULL DEFAULT 'COMMON' CHECK (difficulty IN ('COMMON', 'MEDIUM', 'HARD')),
           reward_coins INTEGER NOT NULL CHECK (reward_coins > 0),
           is_repeatable INTEGER NOT NULL DEFAULT 0 CHECK (is_repeatable IN (0, 1)),
           due_date TEXT,
@@ -77,11 +79,11 @@ function runMigrations(db: Db): void {
       db.exec(`
         INSERT INTO goals_v2 (
           id, workspace_id, group_id, created_by_member_id, title, description,
-          type, reward_coins, is_repeatable, due_date, status, quiz_payload, quest_payload, created_at
+          type, difficulty, reward_coins, is_repeatable, due_date, status, quiz_payload, quest_payload, created_at
         )
         SELECT
           id, workspace_id, group_id, created_by_member_id, title, description,
-          type, reward_coins, is_repeatable, due_date, status, quiz_payload,
+          type, ${hasDifficulty ? 'difficulty' : "'COMMON'"}, reward_coins, is_repeatable, due_date, status, quiz_payload,
           ${hasQuestPayload ? 'quest_payload' : 'NULL'}, created_at
         FROM goals;
       `);
@@ -95,8 +97,15 @@ function runMigrations(db: Db): void {
     } finally {
       db.exec('PRAGMA foreign_keys = ON;');
     }
-  } else if (!hasColumn(db, 'goals', 'quest_payload')) {
-    db.exec('ALTER TABLE goals ADD COLUMN quest_payload TEXT;');
+  } else {
+    if (!hasColumn(db, 'goals', 'quest_payload')) {
+      db.exec('ALTER TABLE goals ADD COLUMN quest_payload TEXT;');
+    }
+    if (!hasColumn(db, 'goals', 'difficulty')) {
+      db.exec(
+        `ALTER TABLE goals ADD COLUMN difficulty TEXT NOT NULL DEFAULT 'COMMON' CHECK (difficulty IN ('COMMON', 'MEDIUM', 'HARD'));`,
+      );
+    }
   }
 }
 

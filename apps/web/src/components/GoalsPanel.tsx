@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { ApiError, apiRequest } from '../api';
 import type {
+  GoalDifficulty,
   GoalItem,
   QuestPayload,
   QuizAnswer,
@@ -8,6 +9,12 @@ import type {
   TimeQuestItem,
   WorkspaceDetail,
 } from '../types';
+
+const DIFFICULTY_META: Record<GoalDifficulty, { label: string; icon: string }> = {
+  COMMON: { label: 'Común', icon: '⚪' },
+  MEDIUM: { label: 'Dificultad media', icon: '🟠' },
+  HARD: { label: 'Dificultad difícil', icon: '🔴' },
+};
 import { Modal } from './Modal';
 import {
   fromQuizPayload,
@@ -66,6 +73,7 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
   const [submissions, setSubmissions] = useState<SubmissionItem[]>([]);
   const [groupFilter, setGroupFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ACTIVE' | 'ARCHIVED' | 'ALL'>('ACTIVE');
+  const [difficultyFilter, setDifficultyFilter] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -75,6 +83,7 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [type, setType] = useState<'TASK' | 'CHALLENGE' | 'QUIZ' | 'PARTICIPATION' | 'TIME_QUEST'>('TASK');
+  const [difficulty, setDifficulty] = useState<GoalDifficulty>('COMMON');
   const [rewardCoins, setRewardCoins] = useState(25);
   const [groupId, setGroupId] = useState('');
   const [isRepeatable, setIsRepeatable] = useState(false);
@@ -112,6 +121,7 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
       const search = new URLSearchParams();
       if (groupFilter) search.set('groupId', groupFilter);
       if (statusFilter !== 'ALL') search.set('status', statusFilter);
+      if (difficultyFilter) search.set('difficulty', difficultyFilter);
       const qs = search.toString() ? `?${search.toString()}` : '';
       const [gList, sList] = await Promise.all([
         apiRequest<GoalItem[]>(`/workspaces/${workspace.id}/goals${qs}`),
@@ -122,7 +132,7 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Error cargando metas');
     }
-  }, [workspace.id, groupFilter, statusFilter]);
+  }, [workspace.id, groupFilter, statusFilter, difficultyFilter]);
 
   useEffect(() => {
     void loadData();
@@ -133,6 +143,7 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
     setTitle('');
     setDescription('');
     setType('TASK');
+    setDifficulty('COMMON');
     setRewardCoins(25);
     setGroupId('');
     setIsRepeatable(false);
@@ -149,6 +160,7 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
     setTitle(g.title);
     setDescription(g.description);
     setType(g.type);
+    setDifficulty(g.difficulty ?? 'COMMON');
     setRewardCoins(g.rewardCoins);
     setGroupId(g.groupId ?? '');
     setIsRepeatable(g.isRepeatable);
@@ -206,6 +218,7 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
           body: {
             title,
             description,
+            difficulty,
             rewardCoins,
             groupId: workspace.type === 'INSTITUTION' ? groupId || null : undefined,
             isRepeatable,
@@ -221,6 +234,7 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
             title,
             description,
             type,
+            difficulty,
             rewardCoins,
             groupId: groupId || null,
             isRepeatable,
@@ -380,6 +394,18 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
 
         <div className="row">
           <select
+            aria-label="Filtrar metas por dificultad"
+            value={difficultyFilter}
+            onChange={(e) => setDifficultyFilter(e.target.value)}
+            style={{ width: 'auto', minWidth: '165px' }}
+          >
+            <option value="">Todas las dificultades</option>
+            <option value="COMMON">⚪ Común</option>
+            <option value="MEDIUM">🟠 Dificultad media</option>
+            <option value="HARD">🔴 Dificultad difícil</option>
+          </select>
+
+          <select
             aria-label="Filtrar metas por estado"
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value as 'ACTIVE' | 'ARCHIVED' | 'ALL')}
@@ -477,14 +503,26 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
               (workspace.type === 'INSTITUTION' && myMember?.role === 'STUDENT'));
           const canAward = g.status === 'ACTIVE' && canManageGoal;
 
+          const diff = g.difficulty ?? 'COMMON';
+          const diffMeta = DIFFICULTY_META[diff];
+
           return (
-            <article key={g.id} className="card" style={{ opacity: g.status === 'ARCHIVED' ? 0.72 : 1 }}>
+            <article
+              key={g.id}
+              className={`card goal-card difficulty-${diff}`}
+              style={{ opacity: g.status === 'ARCHIVED' ? 0.72 : 1 }}
+            >
               <div className="card-header">
                 <div>
-                  <span className="badge info">{g.type}</span>{' '}
-                  {g.status === 'ARCHIVED' ? <span className="badge rejected">Archivada</span> : null}{' '}
-                  {g.groupName ? <span className="badge">{g.groupName}</span> : null}
-                  <h3 style={{ marginTop: '0.4rem' }}>{g.title}</h3>
+                  <div className="row" style={{ gap: '0.35rem', marginBottom: '0.35rem' }}>
+                    <span className={`badge difficulty-badge-${diff}`}>
+                      <span aria-hidden="true">{diffMeta.icon}</span> {diffMeta.label}
+                    </span>
+                    <span className="badge info">{g.type}</span>
+                    {g.status === 'ARCHIVED' ? <span className="badge rejected">Archivada</span> : null}
+                    {g.groupName ? <span className="badge">{g.groupName}</span> : null}
+                  </div>
+                  <h3 className="goal-title">{g.title}</h3>
                 </div>
                 <span className="coin-pill">🪙 +{g.rewardCoins}</span>
               </div>
@@ -492,7 +530,7 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
               <p className="muted" style={{ marginTop: '0.25rem' }}>
                 {g.description || 'Sin descripción adicional.'}
               </p>
-              <p className="muted" style={{ fontSize: '0.82rem' }}>
+              <p className="goal-meta">
                 Creado por: <strong>{g.creatorName}</strong>
                 {g.quizPayload ? ` · ${g.quizPayload.questions.length} preguntas` : ''}
                 {g.questPayload
@@ -631,6 +669,19 @@ export function GoalsPanel({ workspace, refreshKey = 0, onWalletUpdated }: Goals
               <option value="QUIZ">Cuestionario / Prueba (QUIZ)</option>
               <option value="TIME_QUEST">Time Quest con Temporizador (TIME_QUEST)</option>
               <option value="PARTICIPATION">Participación / Evento (PARTICIPATION)</option>
+            </select>
+          </div>
+
+          <div className="field">
+            <label htmlFor="goal-difficulty">Dificultad de la meta</label>
+            <select
+              id="goal-difficulty"
+              value={difficulty}
+              onChange={(e) => setDifficulty(e.target.value as GoalDifficulty)}
+            >
+              <option value="COMMON">⚪ Común (Gris)</option>
+              <option value="MEDIUM">🟠 Dificultad media (Naranja)</option>
+              <option value="HARD">🔴 Dificultad difícil (Rojo)</option>
             </select>
           </div>
 

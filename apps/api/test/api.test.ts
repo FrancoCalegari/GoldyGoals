@@ -1032,3 +1032,54 @@ test('11. Sequential multi-phase TIME_QUEST: timer -> quiz with minPassPercent -
     await app.close();
   }
 });
+
+test('12. Goal difficulty system: COMMON default, MEDIUM, HARD, update & filter', async () => {
+  const { app } = await buildApp({ dbPath: ':memory:' });
+  try {
+    const regA = await jsonReq(app, 'POST', '/api/v1/auth/register', {
+      body: { name: 'Ana', email: 'ana.diff@example.com', password: 'Password123!' },
+    });
+    const tokenA = regA.body.data.accessToken as string;
+    const ws = regA.body.data.workspaces[0];
+
+    await jsonReq(app, 'POST', '/api/v1/auth/register', {
+      body: { name: 'Luis', email: 'luis.diff@example.com', password: 'Password123!', inviteCode: ws.inviteCode },
+    });
+
+    const g1 = await jsonReq(app, 'POST', `/api/v1/workspaces/${ws.id}/goals`, {
+      token: tokenA,
+      body: { title: 'Meta común', type: 'TASK', rewardCoins: 10 },
+    });
+    assert.equal(g1.status, 201);
+    assert.equal(g1.body.data.difficulty, 'COMMON');
+
+    const g2 = await jsonReq(app, 'POST', `/api/v1/workspaces/${ws.id}/goals`, {
+      token: tokenA,
+      body: { title: 'Meta media', type: 'TASK', difficulty: 'MEDIUM', rewardCoins: 30 },
+    });
+    assert.equal(g2.status, 201);
+    assert.equal(g2.body.data.difficulty, 'MEDIUM');
+
+    const g3 = await jsonReq(app, 'POST', `/api/v1/workspaces/${ws.id}/goals`, {
+      token: tokenA,
+      body: { title: 'Meta difícil', type: 'CHALLENGE', difficulty: 'HARD', rewardCoins: 80 },
+    });
+    assert.equal(g3.status, 201);
+    assert.equal(g3.body.data.difficulty, 'HARD');
+
+    const patch = await jsonReq(app, 'PATCH', `/api/v1/workspaces/${ws.id}/goals/${g1.body.data.id}`, {
+      token: tokenA,
+      body: { difficulty: 'HARD' },
+    });
+    assert.equal(patch.status, 200);
+    assert.equal(patch.body.data.difficulty, 'HARD');
+
+    const hardList = await jsonReq(app, 'GET', `/api/v1/workspaces/${ws.id}/goals?difficulty=HARD`, {
+      token: tokenA,
+    });
+    assert.equal(hardList.status, 200);
+    assert.equal(hardList.body.data.length, 2);
+  } finally {
+    await app.close();
+  }
+});

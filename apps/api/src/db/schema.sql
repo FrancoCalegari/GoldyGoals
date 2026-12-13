@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS goals (
   title TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
   type TEXT NOT NULL CHECK (type IN ('TASK', 'CHALLENGE', 'QUIZ', 'PARTICIPATION', 'TIME_QUEST')),
+  difficulty TEXT NOT NULL DEFAULT 'COMMON' CHECK (difficulty IN ('COMMON', 'MEDIUM', 'HARD')),
   reward_coins INTEGER NOT NULL CHECK (reward_coins > 0),
   is_repeatable INTEGER NOT NULL DEFAULT 0 CHECK (is_repeatable IN (0, 1)),
   due_date TEXT,

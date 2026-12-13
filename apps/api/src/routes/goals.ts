@@ -27,12 +27,15 @@ import {
   type WorkspaceContext,
 } from '../plugins/auth.ts';
 
+const DIFFICULTY_VALUES = ['COMMON', 'MEDIUM', 'HARD'] as const;
+
 const createGoalSchema = z
   .object({
     groupId: z.string().min(1).nullable().optional(),
     title: z.string().trim().min(2).max(140),
     description: z.string().trim().max(2000).default(''),
     type: z.enum(['TASK', 'CHALLENGE', 'QUIZ', 'PARTICIPATION', 'TIME_QUEST']),
+    difficulty: z.enum(DIFFICULTY_VALUES).default('COMMON'),
     rewardCoins: z.number().int().positive().max(1_000_000),
     isRepeatable: z.boolean().default(false),
     dueDate: z.string().trim().max(40).nullable().optional(),
@@ -60,6 +63,7 @@ const updateGoalSchema = z.object({
   groupId: z.string().min(1).nullable().optional(),
   title: z.string().trim().min(2).max(140).optional(),
   description: z.string().trim().max(2000).optional(),
+  difficulty: z.enum(DIFFICULTY_VALUES).optional(),
   rewardCoins: z.number().int().positive().max(1_000_000).optional(),
   isRepeatable: z.boolean().optional(),
   dueDate: z.string().trim().max(40).nullable().optional(),
@@ -92,6 +96,7 @@ interface GoalRow {
   title: string;
   description: string;
   type: 'TASK' | 'CHALLENGE' | 'QUIZ' | 'PARTICIPATION' | 'TIME_QUEST';
+  difficulty: (typeof DIFFICULTY_VALUES)[number];
   reward_coins: number;
   is_repeatable: number;
   due_date: string | null;
@@ -207,6 +212,7 @@ function serializeGoal(g: GoalWithMetaRow, ctx: WorkspaceContext) {
     title: g.title,
     description: g.description,
     type: g.type,
+    difficulty: g.difficulty ?? 'COMMON',
     rewardCoins: g.reward_coins,
     isRepeatable: g.is_repeatable === 1,
     dueDate: g.due_date,
@@ -258,8 +264,8 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
       db.prepare(
         `INSERT INTO goals (
           id, workspace_id, group_id, created_by_member_id, title, description,
-          type, reward_coins, is_repeatable, due_date, status, quiz_payload, quest_payload
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`,
+          type, difficulty, reward_coins, is_repeatable, due_date, status, quiz_payload, quest_payload
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`,
       ).run(
         goalId,
         wid,
@@ -268,6 +274,7 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
         body.title,
         body.description,
         body.type,
+        body.difficulty,
         body.rewardCoins,
         body.isRepeatable ? 1 : 0,
         body.dueDate ?? null,
@@ -283,7 +290,7 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
           type: 'GOAL_CREATED',
           title: 'Nueva meta disponible',
           body: `${ctx.user.name} publicó "${body.title}" (+${body.rewardCoins} GoldyCoins).`,
-          payload: { goalId, type: body.type, rewardCoins: body.rewardCoins },
+          payload: { goalId, type: body.type, difficulty: body.difficulty, rewardCoins: body.rewardCoins },
         });
       }
 
@@ -296,6 +303,7 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
           title: body.title,
           description: body.description,
           type: body.type,
+          difficulty: body.difficulty,
           rewardCoins: body.rewardCoins,
           isRepeatable: body.isRepeatable,
           dueDate: body.dueDate ?? null,
@@ -313,7 +321,7 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
     async (request) => {
       const { wid } = request.params as { wid: string };
       const ctx = loadWorkspaceContext(db, request, wid, { allowSuperAdmin: true });
-      const query = request.query as { groupId?: string; type?: string; status?: string };
+      const query = request.query as { groupId?: string; type?: string; status?: string; difficulty?: string };
 
       const conditions = ['g.workspace_id = ?'];
       const params: Array<string> = [wid];
@@ -325,6 +333,10 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
       if (query.type) {
         conditions.push('g.type = ?');
         params.push(query.type);
+      }
+      if (query.difficulty) {
+        conditions.push('g.difficulty = ?');
+        params.push(query.difficulty);
       }
       if (query.status) {
         conditions.push('g.status = ?');
@@ -428,6 +440,7 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
 
       const nextTitle = body.title ?? goal.title;
       const nextDescription = body.description ?? goal.description;
+      const nextDifficulty = body.difficulty ?? goal.difficulty ?? 'COMMON';
       const nextRewardCoins = body.rewardCoins ?? goal.reward_coins;
       const nextIsRepeatable = body.isRepeatable === undefined ? goal.is_repeatable : body.isRepeatable ? 1 : 0;
       const nextDueDate = body.dueDate === undefined ? goal.due_date : body.dueDate;
@@ -439,13 +452,14 @@ export function registerGoalRoutes(app: FastifyInstance, db: Db, eventBus?: Even
 
       db.prepare(
         `UPDATE goals
-         SET group_id = ?, title = ?, description = ?, reward_coins = ?,
+         SET group_id = ?, title = ?, description = ?, difficulty = ?, reward_coins = ?,
              is_repeatable = ?, due_date = ?, status = ?, quiz_payload = ?, quest_payload = ?
          WHERE id = ?`,
       ).run(
         nextGroupId,
         nextTitle,
         nextDescription,
+        nextDifficulty,
         nextRewardCoins,
         nextIsRepeatable,
         nextDueDate,
